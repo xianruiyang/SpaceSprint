@@ -1,0 +1,24 @@
+#include <windows.h>
+101 ICON "spacesprint.ico"
+1 VERSIONINFO
+FILEVERSION SPACESPRINT_MAJOR,SPACESPRINT_MINOR,SPACESPRINT_PATCH,0
+PRODUCTVERSION SPACESPRINT_MAJOR,SPACESPRINT_MINOR,SPACESPRINT_PATCH,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "SpaceSprint Desktop"
+            VALUE "FileVersion", SPACESPRINT_VERSION
+            VALUE "ProductName", "SpaceSprint"
+            VALUE "ProductVersion", SPACESPRINT_VERSION
+            VALUE "OriginalFilename", "SpaceSprintUI.exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -1,0 +1,34 @@
+# Build outputs and machine-local tool settings
+/build/
+/out/
+/cmake-build-*/
+CMakeUserPresets.json
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.pdb
+*.obj
+*.exe
+*.dll
+*.lib
+*.ilk
+*.dmp
+
+# Private logs, working files and local screenshots
+*RuntimeLogFile/
+/recycleBin/
+/*.png
+/overview.svg
+*.log
+*.etl
+*.tmp
+*.local
+.env
+.env.*
+*.pfx
+*.key
+*.pem
+Thumbs.db
+Desktop.ini
