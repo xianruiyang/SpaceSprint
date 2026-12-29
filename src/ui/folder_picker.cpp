@@ -1,9 +1,12 @@
 #include "folder_picker.hpp"
+#include "../internal.hpp"
 
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 namespace spacesprint::ui {
@@ -35,6 +38,30 @@ PickedFolder pick(IFileOpenDialog* dialog, HWND owner) {
     CoTaskMemFree(raw);
     return result;
 }
+
+PickedFolder resolve(std::wstring path) {
+    try {
+        path = detail::absolute_path(path);
+        const auto attrs = GetFileAttributesW(detail::extended_path(path).c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) return {HRESULT_FROM_WIN32(GetLastError()), {}};
+        if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return {HRESULT_FROM_WIN32(ERROR_DIRECTORY), {}};
+        return {S_OK, std::move(path)};
+    } catch (const std::system_error& error) {
+        return {HRESULT_FROM_WIN32(error.code().value()), {}};
+    } catch (const std::invalid_argument&) {
+        return {E_INVALIDARG, {}};
+    }
+}
+
+PickedFolder locate(const std::wstring& path) {
+    PIDLIST_ABSOLUTE item{};
+    auto hr = SHParseDisplayName(path.c_str(),nullptr,&item,0,nullptr);
+    if (SUCCEEDED(hr)) {
+        hr = SHOpenFolderAndSelectItems(item,0,nullptr,0);
+        CoTaskMemFree(item);
+    }
+    return {hr, {}};
+}
 } // namespace
 
 FolderPicker::FolderPicker(HWND owner) : owner_(owner), wake_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
@@ -51,9 +78,17 @@ FolderPicker::~FolderPicker() {
     CloseHandle(wake_);
 }
 
-void FolderPicker::show() { SetEvent(wake_); }
+void FolderPicker::submit(FolderAction action, std::wstring path) {
+    {
+        std::lock_guard guard(mutex_);
+        action_ = action;
+        path_ = std::move(path);
+    }
+    SetEvent(wake_);
+}
 
 void FolderPicker::dismiss() {
+    if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
     const auto tid = tid_.load();
     if (!tid) return;
     EnumThreadWindows(tid, [](HWND w, LPARAM parent) -> BOOL {
@@ -77,16 +112,29 @@ void FolderPicker::run() {
         const auto wait = MsgWaitForMultipleObjects(1, &wake_, FALSE, INFINITE, QS_ALLINPUT);
         if (stop_ || wait == WAIT_FAILED) break;
         if (wait == WAIT_OBJECT_0) {
+            FolderAction action;
+            std::wstring path;
+            {
+                std::lock_guard guard(mutex_);
+                action = std::exchange(action_,FolderAction::idle);
+                path = std::move(path_);
+            }
             PickedFolder chosen;
-            try { chosen = pick(dialog.Get(), owner_); }
+            try {
+                if (action==FolderAction::resolve) chosen = resolve(std::move(path));
+                else if (action==FolderAction::locate) chosen = locate(path);
+                else if (action==FolderAction::choose) chosen = pick(dialog.Get(), owner_);
+            }
             catch (...) { chosen.status = E_FAIL; }
             {
                 std::lock_guard guard(mutex_);
                 result_ = std::move(chosen);
             }
             PostMessageW(owner_, folder_picked, 0, 0);
-            dialog.Reset();
-            if (!stop_ && SUCCEEDED(com)) dialog = make_picker();
+            if (action==FolderAction::choose) {
+                dialog.Reset();
+                if (!stop_ && SUCCEEDED(com)) dialog = make_picker();
+            }
         } else {
             MSG message{};
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {

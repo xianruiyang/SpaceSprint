@@ -34,6 +34,7 @@ void Window::prepare_cleanup(cleanup::Mode mode, bool retry, const Row* only) {
     stable_until_ = 0;
     task_ = std::make_shared<CleanupTask>();
     auto* job = task_.get();
+    job->root = root_;
     job->selection_count = count;
     job->worker = std::jthread([window=hwnd_,job,mode,base=frame_.snapshot,index=frame_.index,
                                 single=std::move(single),selected=std::move(selected),failed=std::move(failed)] {
@@ -102,11 +103,14 @@ void Window::cleanup_done() {
     task_->worker.join();
     const auto previous = std::exchange(action_, Action::idle);
     page_ = 0;
+    page_wheel_ = 0;
+    problem_.reset();
+    hide_tip();
     stable_until_ = 0;
     if (closing_) { task_.reset(); PostMessageW(hwnd_,WM_CLOSE,0,0); return; }
 
     if (!task_->failure.empty()) {
-        toast(task_->failure);
+        toast(task_->failure,Icon::warning);
         if (previous == Action::running && task_->plan.snapshot->root == root_) {
             for (const auto& item : task_->plan.items) queue_change(parent_of(task_->plan.path(item)));
         }
@@ -117,6 +121,7 @@ void Window::cleanup_done() {
             task_.reset();
             toast(L"已取消预览，未改动文件。");
         } else {
+            end_address();
             action_ = Action::preview;
             SetFocus(hwnd_);
         }
@@ -138,7 +143,11 @@ void Window::cleanup_done() {
                 marks_.erase(path,item.target.directory);
             }
             selection_changed();
-            if (result.failed || result.cancelled) action_ = Action::receipt;
+            if (result.failed || result.cancelled) {
+                end_address();
+                action_ = Action::receipt;
+                SetFocus(hwnd_);
+            }
             sync_changes(true);
         } else toast(L"先前目录的清理已结束，结果可在清理记录中查看。");
     }
@@ -150,10 +159,13 @@ void Window::cleanup_done() {
 }
 
 void Window::close_panel() {
+    hide_tip();
     if (action_ == Action::preview) task_.reset();
     if (action_ == Action::receipt) receipt_bar_ = false;
     action_ = Action::idle;
     page_ = 0;
+    page_wheel_ = 0;
+    problem_.reset();
     hits_.clear();
     hover_ = {};
     update_caption();
@@ -162,8 +174,12 @@ void Window::close_panel() {
 
 void Window::show_receipt() {
     if (!receipt_ || busy()) return;
+    hide_tip();
+    end_address();
     action_ = Action::receipt;
     page_ = 0;
+    page_wheel_ = 0;
+    problem_.reset();
     hits_.clear();
     hover_ = {};
     SetFocus(hwnd_);
@@ -172,12 +188,45 @@ void Window::show_receipt() {
     redraw();
 }
 
-void Window::turn_page(int delta) {
+void Window::go_to_page(std::size_t requested) {
+    if (!modal()) return;
     const auto count = action_ == Action::preview ? task_->plan.items.size() : receipt_->items.size();
-    if (delta < 0 && page_) --page_;
-    else if (delta > 0 && (page_+1)*per_page_ < count) ++page_;
-    else return;
+    const auto next=(std::min)(requested,count?(count-1)/per_page_:0);
+    if (next==page_ && !problem_) return;
+    hide_tip();
+    page_=next;
+    problem_.reset();
     redraw_status();
+}
+
+void Window::seek_page(float x) {
+    if (!modal() || press_.part!=Part::page_track || press_.index<=1) return;
+    const auto& b=press_.bounds;
+    const auto fraction=std::clamp(static_cast<double>(x-b.x)/b.w,0.,1.);
+    go_to_page(static_cast<std::size_t>(fraction*(press_.index-1)+.5));
+}
+
+void Window::turn_page(int delta) {
+    if (delta<0) go_to_page(page_-(std::min)(page_,static_cast<std::size_t>(-delta)));
+    else if (delta>0) go_to_page(page_+static_cast<std::size_t>(delta));
+}
+
+void Window::next_problem() {
+    if (!modal()) return;
+    const bool preview=action_==Action::preview;
+    if (preview ? task_->plan.eligible==task_->plan.items.size() :
+                  !receipt_->failed && !receipt_->cancelled) return;
+    const auto count=preview?task_->plan.items.size():receipt_->items.size();
+    auto i=problem_?*problem_+1:page_*per_page_;
+    for (std::size_t visited=0;visited<count;++visited,++i) {
+        if (i>=count) i=0;
+        if (preview ? task_->plan.items[i].error!=0 : receipt_->items[i].status!=S_OK) {
+            go_to_page(i/per_page_);
+            problem_=i;
+            redraw_status();
+            return;
+        }
+    }
 }
 
 void Window::copy_manifest() {
@@ -203,6 +252,7 @@ bool Window::cleanup_click(Part part) {
     case Part::receipt: show_receipt(); break;
     case Part::previous_page: turn_page(-1); break;
     case Part::next_page: turn_page(1); break;
+    case Part::next_problem: next_problem(); break;
     case Part::copy_manifest: copy_manifest(); break;
     case Part::retry:
         if (receipt_ && receipt_->root == root_) prepare_cleanup(receipt_->mode,true);

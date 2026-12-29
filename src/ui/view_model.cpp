@@ -853,36 +853,41 @@ struct Projector::State {
 
     std::vector<MapRow> tile_rows(const Snapshot& data, Index directory,
         std::wstring_view path, SortBy sort, std::size_t limit,
-        const Obsolescence& stop, Listing* listing = nullptr) const {
+        const Obsolescence& stop, Listing* listing = nullptr,
+        std::vector<Tile>* preview = nullptr) const {
+        // Keep the next few candidates in the same heap. They still count
+        // towards the group and never change the cutoff used by its list.
+        const auto capacity = limit + (preview ? 5 : 0);
         std::vector<Candidate> items;
-        items.reserve(limit);
+        items.reserve(capacity);
         Row others;
         others.kind = Kind::others;
         others.name = L"其他项目";
         const MapOrder order{data};
-        const auto add = [&](Candidate candidate) {
-            if (!candidate.score) return;
-            const auto remainder = retain(items, candidate, limit, order);
-            if (!remainder) return;
+        const auto group = [&](const Candidate& member) {
             if (listing) {
                 // Filter after displacement so a search never changes which
                 // items belong to the group, including ties at the cutoff.
-                if (filter.size_matches(remainder->score)) {
-                    const auto name = order.name(*remainder);
-                    if (filter.name_matches(name)) listing->add(*remainder, name.size());
+                if (filter.size_matches(member.score)) {
+                    const auto name = order.name(member);
+                    if (filter.name_matches(name)) listing->add(member, name.size());
                 }
                 return;
             }
             ++others.members;
-            const auto* usage = remainder->kind == Kind::folder
-                ? &data.directories[remainder->index].usage : nullptr;
+            const auto* usage = member.kind == Kind::folder
+                ? &data.directories[member.index].usage : nullptr;
             const auto size = usage ? usage->unique
-                : file_bytes(data.files[data.entries[remainder->index].file]);
+                : file_bytes(data.files[data.entries[member.index].file]);
             others.size.logical += size.logical;
             others.size.allocated += size.allocated;
             others.files += usage ? usage->files : 1;
             others.folders += usage ? usage->folders + 1 : 0;
             others.errors += usage ? usage->errors : 0;
+        };
+        const auto add = [&](Candidate candidate) {
+            if (!candidate.score) return;
+            if (const auto remainder = retain(items, candidate, capacity, order)) group(*remainder);
         };
         std::size_t visited = 0;
         for (auto child = links->first_child[directory]; child != none; child = links->next_child[child]) {
@@ -900,6 +905,14 @@ struct Projector::State {
 
         if (listing) return {};
         std::sort(items.begin(), items.end(), order);
+        if (preview && items.size() > limit) {
+            preview->reserve(items.size() - limit);
+            for (auto i = limit; i < items.size(); ++i) {
+                group(items[i]);
+                preview->push_back({materialize(data, items[i], path), {}});
+            }
+            items.resize(limit);
+        }
         std::vector<MapRow> rows;
         rows.reserve(items.size() + 2);
         for (const auto candidate : items) {
@@ -1022,12 +1035,15 @@ View Projector::project(const Snapshot& data, const Query& requested, bool final
         if (stop.now()) return {};
         return view;
     }
-    auto tiles = state_->tile_rows(data, view.directory, view.location, query.sort, tile_limit, stop);
+    std::vector<Tile> preview;
+    auto tiles = state_->tile_rows(data, view.directory, view.location, query.sort, tile_limit, stop,
+                                   nullptr, &preview);
     if (stop.now()) return {};
     const auto scope_size = selected(view.scope.unique, query.sort);
     view.tiles.reserve(tiles.size());
     for (auto& row : tiles) {
         Tile tile{std::move(row.row), {}};
+        if (tile.item.kind == Kind::others) tile.children = std::move(preview);
         if (row.directory != none) {
             auto children = state_->tile_rows(data, row.directory, tile.item.path,
                 query.sort, child_limit, stop);

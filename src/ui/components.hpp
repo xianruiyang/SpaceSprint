@@ -15,7 +15,9 @@ enum class Part {
     ancestors, details, allocated, logical, ranking, current, search, clear_search,
     tile, list_item, mark, scroll, local, copy, clear_selection, locate, open_root,
     choose_drive, help, watch, recycle, permanent, stop_cleanup, confirm_cleanup, dismiss,
-    previous_page, next_page, copy_manifest, receipt, retry, previous_members, next_members
+    previous_page, next_page, copy_manifest, receipt, retry, previous_members, next_members,
+    address, submit_address, cancel_address, divider, manifest_row, next_problem, page_track,
+    group_entry
 };
 
 struct Hit {

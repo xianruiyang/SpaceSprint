@@ -32,7 +32,9 @@ const Row* find_tile(const std::vector<Tile>& tiles, const std::wstring& path) {
     for (const auto& tile : tiles) {
         if ((tile.item.kind == Kind::file || tile.item.kind == Kind::folder) &&
             tile.item.path == path) return &tile.item;
-        if (auto* child = find_tile(tile.children, path)) return child;
+        if (tile.item.kind == Kind::folder) {
+            if (auto* child = find_tile(tile.children, path)) return child;
+        }
     }
     return nullptr;
 }
@@ -89,9 +91,26 @@ void Window::init() {
                             0,0,1,1, hwnd_, nullptr, instance_, nullptr);
     if (!edit_) throw std::runtime_error("Cannot create filter");
     SetWindowSubclass(edit_, edit_proc, 1, reinterpret_cast<DWORD_PTR>(this));
+    address_ = CreateWindowExW(0,L"EDIT",nullptr,WS_CHILD|ES_AUTOHSCROLL|WS_TABSTOP,
+                              0,0,1,1,hwnd_,nullptr,instance_,nullptr);
+    if (!address_) throw std::runtime_error("Cannot create address input");
+    SetWindowSubclass(address_,edit_proc,2,reinterpret_cast<DWORD_PTR>(this));
+    SendMessageW(address_,EM_SETLIMITTEXT,32767,0);
+    SendMessageW(address_,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(L"输入或粘贴目录路径，按 Enter 扫描"));
     SendMessageW(edit_, EM_SETLIMITTEXT, 512, 0);
     SendMessageW(edit_, EM_SETCUEBANNER, TRUE,
                  reinterpret_cast<LPARAM>(L"筛选名称、*.zip 或 >100 MiB"));
+    tooltip_=CreateWindowExW(WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT,
+        TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,
+        CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,hwnd_,nullptr,instance_,nullptr);
+    if (tooltip_) {
+        TOOLINFOW tool{sizeof(tool)};
+        tool.hwnd=hwnd_;
+        tool.uId=1;
+        tool.uFlags=TTF_TRACK|TTF_ABSOLUTE|TTF_TRANSPARENT;
+        tool.lpszText=const_cast<LPWSTR>(L" ");
+        SendMessageW(tooltip_,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&tool));
+    }
     set_font();
     session_ = std::make_unique<ScanSession>(hwnd_);
     watcher_ = std::make_unique<FolderWatch>(hwnd_);
@@ -103,24 +122,31 @@ void Window::set_font() {
     font_ = CreateFontW(-px(14,scale_), 0,0,0, FW_NORMAL, 0,0,0, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_DONTCARE, L"Microsoft YaHei UI");
     SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+    SendMessageW(address_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+    if (tooltip_) {
+        SendMessageW(tooltip_,WM_SETFONT,reinterpret_cast<WPARAM>(font_),FALSE);
+        SendMessageW(tooltip_,TTM_SETMAXTIPWIDTH,0,px(610,scale_));
+    }
     if (old) DeleteObject(old);
 }
 
 void Window::layout_edit() {
     if (!edit_) return;
-    if (!view() || modal() || search_box_.w < 50) {
-        if (IsWindowVisible(edit_)) ShowWindow(edit_, SW_HIDE);
-        return;
-    }
-    const Box b{search_box_.x + 34, search_box_.cy() - 10, search_box_.w - 67, 22};
-    const int x=px(b.x,scale_), y=px(b.y,scale_), w=px(b.w,scale_), h=px(b.h,scale_);
-    RECT rect{};
-    GetWindowRect(edit_, &rect);
-    MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&rect), 2);
-    if (rect.left != x || rect.top != y || rect.right != x+w || rect.bottom != y+h ||
-        !(GetWindowLongPtrW(edit_, GWL_STYLE) & WS_VISIBLE)) {
-        SetWindowPos(edit_, nullptr, x,y,w,h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    }
+    const auto place=[&](HWND child,const Box& b,bool show) {
+        const bool visible=(GetWindowLongPtrW(child,GWL_STYLE)&WS_VISIBLE)!=0;
+        if (!show || modal() || b.w<20) {
+            if (visible) ShowWindow(child,SW_HIDE);
+            return;
+        }
+        const int x=px(b.x,scale_), y=px(b.y,scale_), w=px(b.w,scale_), h=px(b.h,scale_);
+        RECT rect{};
+        GetWindowRect(child, &rect);
+        MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&rect), 2);
+        if (!visible || rect.left!=x || rect.top!=y || rect.right!=x+w || rect.bottom!=y+h)
+            SetWindowPos(child,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    };
+    place(address_,{address_box_.x+39,address_box_.cy()-10,address_box_.w-51,22},entering_path_);
+    place(edit_,{search_box_.x+34,search_box_.cy()-10,search_box_.w-67,22},view()!=nullptr);
 }
 
 void Window::redraw() { InvalidateRect(hwnd_, nullptr, FALSE); }
@@ -130,6 +156,72 @@ void Window::redraw_body() {
     GetClientRect(hwnd_, &rect);
     rect.top = px(frame_.scanning ? 60.f : 64.f, scale_);
     InvalidateRect(hwnd_, &rect, FALSE);
+}
+
+RECT Window::list_rect() const {
+    const auto b=list_panel_box_;
+    return {px(b.x,scale_)-1,px(b.y,scale_)-1,px(b.right(),scale_)+1,px(b.bottom(),scale_)+1};
+}
+
+void Window::redraw_list() {
+    if (!view() || modal() || view()->query.others_limit || list_panel_box_.w<=0) {
+        redraw_body();
+        return;
+    }
+    const auto rect=list_rect();
+    InvalidateRect(hwnd_,&rect,FALSE);
+}
+
+RECT Window::progress_rect() const {
+    RECT rect{};
+    GetClientRect(hwnd_,&rect);
+    rect.top=px(60,scale_);
+    rect.bottom=px(118,scale_);
+    return rect;
+}
+
+void Window::hide_tip() {
+    KillTimer(hwnd_,tip_timer);
+    if (!tooltip_ || tip_text_.empty()) return;
+    TOOLINFOW tool{sizeof(tool)};
+    tool.hwnd=hwnd_;
+    tool.uId=1;
+    SendMessageW(tooltip_,TTM_TRACKACTIVATE,FALSE,reinterpret_cast<LPARAM>(&tool));
+    tip_text_.clear();
+}
+
+void Window::show_tip() {
+    KillTimer(hwnd_,tip_timer);
+    if (!tooltip_ || down_ || menu_ || GetForegroundWindow()!=hwnd_) return;
+    POINT pt{};
+    GetCursorPos(&pt);
+    auto client=pt;
+    ScreenToClient(hwnd_,&client);
+    if (!hover_.bounds.contains(client.x/scale_,client.y/scale_)) return;
+    const auto& row=hover_.row;
+    if (hover_.part==Part::manifest_row) tip_text_=hover_.hint;
+    else if (hover_.part==Part::address && !entering_path_) tip_text_=root_;
+    else if (!row.path.empty()) {
+        tip_text_=row.path+L"\n分配大小  "+size_text(row.size.allocated)+L"     逻辑大小  "+size_text(row.size.logical);
+        if (row.kind==Kind::folder)
+            tip_text_+=L"\n"+count_text(row.files)+L" 个文件    "+count_text(row.folders)+L" 个目录";
+        if (row.alias) tip_text_+=L"\n共享硬链接，容量已在其他位置计入";
+    }
+    if (tip_text_.empty()) return;
+    TOOLINFOW tool{sizeof(tool)};
+    tool.hwnd=hwnd_;
+    tool.uId=1;
+    tool.lpszText=tip_text_.data();
+    SendMessageW(tooltip_,TTM_UPDATETIPTEXTW,0,reinterpret_cast<LPARAM>(&tool));
+    const auto size=SendMessageW(tooltip_,TTM_GETBUBBLESIZE,0,reinterpret_cast<LPARAM>(&tool));
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST),&monitor);
+    const auto& area=monitor.rcWork;
+    const auto x=(std::max)(area.left,(std::min)(pt.x+px(13,scale_),area.right-LOWORD(size)-6));
+    auto y=pt.y+px(22,scale_);
+    if (y+HIWORD(size)>area.bottom) y=(std::max)(area.top,pt.y-HIWORD(size)-px(10,scale_));
+    SendMessageW(tooltip_,TTM_TRACKPOSITION,0,MAKELPARAM(x,y));
+    SendMessageW(tooltip_,TTM_TRACKACTIVATE,TRUE,reinterpret_cast<LPARAM>(&tool));
 }
 
 RECT Window::status_rect() const {
@@ -165,11 +257,40 @@ void Window::search_changed() {
     wchar_t text[513]{};
     GetWindowTextW(edit_, text, 513);
     filter_ = text;
+    pending_result_=ResultAction::none;
     SetTimer(hwnd_, filter_timer, 120, nullptr);
-    redraw_body();
+    redraw_list();
 }
 
-void Window::toast(std::wstring text, bool status_only) {
+void Window::apply_search(bool focus_result) {
+    KillTimer(hwnd_,filter_timer);
+    if (filter_.empty() && !query_.filter.empty()) {
+        clear_search();
+        return;
+    }
+    if (query_.filter!=filter_) {
+        if (query_.filter.empty()) filter_origin_=scroll_/item_height_;
+        query_.filter=filter_;
+        focus_.reset();
+        request();
+    }
+    if (focus_result) select_results(ResultAction::first);
+}
+
+void Window::clear_search() {
+    const auto first=filter_origin_;
+    filter_origin_.reset();
+    const bool changed=!query_.filter.empty();
+    set_search({});
+    if (changed) {
+        focus_.reset();
+        request();
+        restore_scroll_=first.value_or(0.f);
+    } else redraw_list();
+}
+
+void Window::toast(std::wstring text, Icon icon, bool status_only) {
+    notice_icon_=icon;
     notice_ = std::move(text);
     notice_until_ = GetTickCount64() + 2600;
     SetTimer(hwnd_, notice_timer, 2600, nullptr);
@@ -180,29 +301,37 @@ void Window::toast(std::wstring text, bool status_only) {
 void Window::open(std::wstring path, bool reload) {
     if (modal()) return;
     try { path = detail::absolute_path(path); }
-    catch (...) { toast(L"无法识别目录路径"); return; }
+    catch (...) { toast(L"无法识别目录路径",Icon::warning); return; }
+    end_address();
+    hide_tip();
     session_->cancel();
+    auto previous=reload?frame_.view:nullptr;
+    range_anchor_.reset();
+    pending_result_=ResultAction::none;
     if (!reload) {
         position_ = 0;
         history_.clear();
         query_.location.clear();
         query_.others_limit = 0;
         marks_.clear();
+        filter_origin_.reset();
         set_search({});
         query_.ranking = true;
         receipt_bar_ = false;
         syncing_receipt_ = false;
     }
     root_ = std::move(path);
-    restore_scroll_.reset();
+    if (reload && previous) restore_scroll_=scroll_/item_height_;
+    else restore_scroll_.reset();
     focus_.reset();
     hover_ = {};
     hits_.clear();
     reveal_.clear();
-    scroll_ = 0;
+    if (!previous) scroll_ = 0;
     stable_until_ = 0;
     started_ = GetTickCount64();
     frame_ = {};
+    frame_.view=std::move(previous);
     frame_.scanning = true;
     update_caption();
     arm_watch();
@@ -272,6 +401,12 @@ void Window::accept() {
     if (!frame_.scanning) KillTimer(hwnd_, refresh_timer);
     if (const auto* v = view()) {
         root_ = v->root;
+        if (!frame_.scanning && !frame_.cancelled && frame_.error.empty() &&
+            (recent_.empty() || recent_.front()!=root_)) {
+            std::erase(recent_,root_);
+            recent_.insert(recent_.begin(),root_);
+            if (recent_.size()>6) recent_.pop_back();
+        }
         if (history_.empty()) history_.push_back({v->query});
         if (!frame_.scanning || query_.location.empty()) {
             if (query_.others_limit && !v->query.others_limit && query_.location != v->location) {
@@ -288,12 +423,30 @@ void Window::accept() {
             last_sync_.clear();
         } else if (sync_finished && old && frame_.error.empty()) {
             describe_change(old->scope,v->scope);
+            // Keep the first visible row in place when an earlier entry
+            // grows, arrives or vanishes. At the top, show new leaders.
+            if (!restore_scroll_ && old->query.filter==v->query.filter &&
+                old->query.sort==v->query.sort && old->query.ranking==v->query.ranking &&
+                old->query.others_limit==v->query.others_limit && scroll_>=item_height_) {
+                const auto pos=scroll_/item_height_;
+                const auto i=static_cast<std::size_t>(v->query.others_limit?std::round(pos):pos);
+                if (i<old->row_count()) {
+                    const auto anchor=old->row_at(i);
+                    const auto j=v->find_row(anchor.path);
+                    if (j<v->row_count()) {
+                        const auto updated=v->row_at(j);
+                        if (updated.id==anchor.id && updated.volume_serial==anchor.volume_serial &&
+                            updated.kind==anchor.kind)
+                            scroll_=(static_cast<float>(j)+(pos-static_cast<float>(i)))*item_height_;
+                    }
+                }
+            }
         }
-        if (v->query == query_ && restore_scroll_) {
-            scroll_ = *restore_scroll_;
+        if (restore_scroll_ && results_current() && (!frame_.scanning || *restore_scroll_==0)) {
+            scroll_ = *restore_scroll_*item_height_;
             restore_scroll_.reset();
         }
-        if (!reveal_.empty() && !v->query.ranking && !v->query.others_limit) {
+        if (!reveal_.empty() && !v->query.ranking && results_current()) {
             const auto i = v->find_row(reveal_);
             if (i != v->row_count()) {
                 focus_ = v->row_at(i);
@@ -314,7 +467,10 @@ void Window::accept() {
             marks_ = std::move(*frame_.reconciled);
             frame_.reconciled.reset();
         }
-        if (!frame_.error.empty()) toast(frame_.error);
+        if (!frame_.error.empty()) {
+            pending_result_=ResultAction::none;
+            toast(frame_.error,Icon::warning);
+        } else if (pending_result_!=ResultAction::none) select_results(pending_result_);
     }
     if (sync_finished) sync_complete();
     else if (!frame_.scanning && !frame_.automatic && !frame_.local && syncing_receipt_ && !dirty_since_) {
@@ -322,14 +478,18 @@ void Window::accept() {
         sync_complete();
     }
     update_caption();
+    hide_tip();
     hover_ = {};
     hits_.clear();
     if (body_only) redraw_body(); else redraw();
 }
 
 void Window::request() {
-    restore_scroll_.reset();
-    scroll_ = 0;
+    hide_tip();
+    range_anchor_.reset();
+    pending_result_=ResultAction::none;
+    // Keep the old rows still while the worker is preparing their replacements.
+    restore_scroll_=0.f;
     hover_ = {};
     stable_until_ = 0;
     session_->change(query_);
@@ -338,8 +498,9 @@ void Window::request() {
 
 void Window::navigate(std::wstring path, std::wstring reveal, std::size_t others_limit, bool shared) {
     if (!view() || path.empty()) return;
-    if (path != query_.location || query_.others_limit != others_limit) {
-        history_[position_] = {query_, scroll_};
+    if (path != query_.location || query_.others_limit != others_limit ||
+        (!reveal.empty() && (query_.ranking || !query_.filter.empty()))) {
+        history_[position_] = {query_, scroll_/item_height_, filter_origin_};
         if (position_+1 < history_.size()) history_.resize(position_+1);
         history_.emplace_back();
         position_ = history_.size()-1;
@@ -347,6 +508,7 @@ void Window::navigate(std::wstring path, std::wstring reveal, std::size_t others
     query_.location = std::move(path);
     query_.others_limit = others_limit;
     if (others_limit || shared) query_.ranking = shared;
+    filter_origin_.reset();
     set_search({});
     focus_.reset();
     reveal_ = std::move(reveal);
@@ -366,20 +528,20 @@ void Window::navigate(std::wstring path, std::wstring reveal, std::size_t others
 
 void Window::move_history(int delta) {
     if (!view() || (delta < 0 && !position_) || (delta > 0 && position_+1 >= history_.size())) return;
-    history_[position_] = {query_, scroll_};
+    history_[position_] = {query_, scroll_/item_height_, filter_origin_};
     if (delta < 0) --position_; else ++position_;
     query_ = history_[position_].query;
+    filter_origin_=history_[position_].unfiltered;
     set_search(query_.filter);
     reveal_.clear();
     focus_.reset();
     request();
-    restore_scroll_ = history_[position_].scroll;
+    restore_scroll_ = history_[position_].first_row;
 }
 
 void Window::up() {
     if (view() && query_.others_limit) { move_history(-1); return; }
-    if (view() && position_ && history_[position_-1].query.others_limit &&
-        history_[position_-1].query.location == parent_of(view()->location)) {
+    if (view() && position_ && history_[position_-1].query.location == parent_of(view()->location)) {
         move_history(-1);
         return;
     }
@@ -388,14 +550,27 @@ void Window::up() {
 
 LRESULT CALLBACK Window::edit_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
     auto* self = reinterpret_cast<Window*>(data);
+    const bool address=hwnd==self->address_;
+    if (message==WM_KEYDOWN && GetKeyState(VK_CONTROL)<0) {
+        if (wp=='L') { self->begin_address(); return 0; }
+        if (wp=='O') { self->choose(); return 0; }
+        if (wp=='F' && self->view()) {
+            self->end_address();
+            SetFocus(self->edit_);
+            SendMessageW(self->edit_,EM_SETSEL,0,-1);
+            return 0;
+        }
+    }
     if (message == WM_KEYDOWN && wp == VK_ESCAPE) {
-        self->set_search({});
-        self->request();
+        if (address) self->end_address();
+        else self->clear_search();
         SetFocus(self->hwnd_);
         return 0;
     }
-    if (message == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_TAB)) {
-        SendMessageW(self->hwnd_, WM_TIMER, filter_timer, 0);
+    if (message == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_TAB || (!address && wp==VK_DOWN))) {
+        if (address && wp==VK_RETURN) { self->submit_address(); return 0; }
+        if (address) self->end_address();
+        else self->apply_search(wp!=VK_TAB);
         SetFocus(self->hwnd_);
         return 0;
     }
@@ -404,7 +579,8 @@ LRESULT CALLBACK Window::edit_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp
         SendMessageW(hwnd, EM_SETSEL, 0, -1);
         return 0;
     }
-    if (message == WM_SETFOCUS || message == WM_KILLFOCUS) self->redraw_body();
+    if (!address && message==WM_SETFOCUS) self->end_address();
+    if (!address && (message==WM_SETFOCUS || message==WM_KILLFOCUS)) self->redraw_list();
     return DefSubclassProc(hwnd, message, wp, lp);
 }
 
@@ -431,6 +607,7 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
     const float y = static_cast<float>(GET_Y_LPARAM(lp)) / scale_;
     switch (msg) {
     case WM_CREATE: init(); return 0;
+    case WM_ACTIVATE: if (LOWORD(wp)==WA_INACTIVE) hide_tip(); break;
     // The visible frame is client-drawn. Acknowledge activation without
     // letting the theme paint over it. Windows owns the minimized icon.
     case WM_NCPAINT: return 0;
@@ -471,6 +648,7 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SIZE:
+        hide_tip();
         if (wp != SIZE_MINIMIZED) {
             width_ = static_cast<float>(LOWORD(lp))/scale_;
             height_ = static_cast<float>(HIWORD(lp))/scale_;
@@ -489,17 +667,21 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PRINT: case WM_PRINTCLIENT: {
         auto dc = reinterpret_cast<HDC>(wp);
         paint(dc);
-        if (IsWindowVisible(edit_)) {
-            RECT e{}; GetWindowRect(edit_,&e);
+        for (const auto child:{edit_,address_}) {
+            if (!IsWindowVisible(child)) continue;
+            RECT e{}; GetWindowRect(child,&e);
             MapWindowPoints(nullptr,hwnd_,reinterpret_cast<POINT*>(&e),2);
             const auto save=SaveDC(dc);
             SetViewportOrgEx(dc,e.left,e.top,nullptr);
             IntersectClipRect(dc,0,0,e.right-e.left,e.bottom-e.top);
-            SendMessageW(edit_,WM_PRINTCLIENT,wp,PRF_CLIENT|PRF_ERASEBKGND);
+            SendMessageW(child,WM_PRINTCLIENT,wp,PRF_CLIENT|PRF_ERASEBKGND);
             RestoreDC(dc,save);
         }
         return 0;
     }
+    case WM_CTLCOLORSTATIC:
+        if (reinterpret_cast<HWND>(lp)!=address_) break;
+        [[fallthrough]];
     case WM_CTLCOLOREDIT: {
         auto dc=reinterpret_cast<HDC>(wp);
         SetTextColor(dc,RGB(21,47,60));
@@ -508,6 +690,10 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND:
         if (reinterpret_cast<HWND>(lp)==edit_ && HIWORD(wp)==EN_CHANGE) search_changed();
+        if (reinterpret_cast<HWND>(lp)==address_ && HIWORD(wp)==EN_CHANGE && !address_error_.empty()) {
+            address_error_.clear();
+            redraw();
+        }
         return 0;
     case WM_TIMER:
         if (wp == live_timer) sync_changes();
@@ -517,15 +703,11 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         }
         else if (wp == cleanup_timer && busy()) redraw_status();
         else if (wp == close_timer) {
-            if (choosing_) picker_->dismiss();
+            if (shell_action_!=FolderAction::idle) picker_->dismiss();
             else if (!busy()) PostMessageW(hwnd_,WM_CLOSE,0,0);
-        } else if (wp == filter_timer) {
-            KillTimer(hwnd_,filter_timer);
-            if (query_.filter != filter_) {
-                query_.filter=filter_;
-                focus_.reset();
-                request();
-            }
+        } else if (wp == tip_timer) show_tip();
+        else if (wp == filter_timer) {
+            apply_search();
         } else if (wp == notice_timer) {
             if (GetTickCount64() >= notice_until_) {
                 notice_.clear();
@@ -538,7 +720,10 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
                 start_scan();
             }
             if (awaiting_) accept();
-            if (frame_.scanning) redraw_body();
+            if (frame_.scanning) {
+                const auto rect=progress_rect();
+                InvalidateRect(hwnd_,&rect,FALSE);
+            }
             else if (!awaiting_) KillTimer(hwnd_,refresh_timer);
         }
         return 0;
@@ -547,10 +732,16 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
     case folder_picked: picker_done(); return 0;
     case cleanup_ready: cleanup_done(); return 0;
     case clipboard_ready:
-        if (auto notice = clipboard_.finish(hwnd_); !notice.empty()) toast(std::move(notice),true);
+        if (auto notice = clipboard_.finish(hwnd_); !notice.empty()) toast(std::move(notice),Icon::copy,true);
         return 0;
     case WM_MOUSEMOVE:
-        if (dragging_) {
+        if (down_ && press_.part==Part::page_track) {
+            seek_page(x);
+        } else if (resizing_list_) {
+            const auto next=std::round(drag_scroll_+divider_grab_-x);
+            preferred_list_width_=std::clamp(next,348.f,(std::max)(348.f,width_-510.f));
+            redraw_body();
+        } else if (dragging_) {
             const auto span = track_.h - thumb_.h;
             if (span > 0) scroll(drag_scroll_+(y-drag_y_)*max_scroll_/span);
         } else {
@@ -562,27 +753,47 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_MOUSELEAVE:
-        tracking_=false; hover_={}; redraw(); return 0;
+        hide_tip(); tracking_=false; hover_={}; redraw(); return 0;
     case WM_SETCURSOR:
         if (LOWORD(lp)==HTCLIENT) {
-            const auto hand=hover_.part!=Part::empty && hover_.part!=Part::scroll;
-            SetCursor(LoadCursorW(nullptr,hand?IDC_HAND:IDC_ARROW));
+            const auto hand=hover_.part!=Part::empty && hover_.part!=Part::scroll && hover_.part!=Part::manifest_row;
+            SetCursor(LoadCursorW(nullptr,resizing_list_ || hover_.part==Part::divider?IDC_SIZEWE:hand?IDC_HAND:IDC_ARROW));
             return TRUE;
         }
         break;
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
+        hide_tip();
         SetFocus(hwnd_);
         // Aggregate tiles navigate on the first click. The new map may already be under the cursor.
-        if (msg==WM_LBUTTONDBLCLK && press_.part==Part::tile && press_.row.path.empty()) return 0;
+        if (msg==WM_LBUTTONDBLCLK && (press_.part==Part::group_entry ||
+            (press_.part==Part::tile && press_.row.path.empty()))) return 0;
         press_=hit(x,y);
-        if (press_.part==Part::empty) { if (!modal()) focus_.reset(); redraw_body(); return 0; }
+        if (entering_path_ && press_.part!=Part::address && press_.part!=Part::submit_address &&
+            press_.part!=Part::cancel_address) end_address();
+        if (press_.part==Part::empty) {
+            if (!modal()) { focus_.reset(); range_anchor_.reset(); }
+            redraw_body();
+            return 0;
+        }
+        if (press_.part==Part::divider && msg==WM_LBUTTONDBLCLK) {
+            preferred_list_width_=0;
+            hover_={};
+            redraw_body();
+            return 0;
+        }
         if (msg == WM_LBUTTONDBLCLK && (press_.part == Part::tile || press_.part == Part::list_item)) {
             click(press_,true,false);
             return 0;
         }
         down_=true;
         SetCapture(hwnd_);
-        if (press_.part==Part::scroll) {
+        if (press_.part==Part::page_track) {
+            seek_page(x);
+        } else if (press_.part==Part::divider) {
+            resizing_list_=true;
+            divider_grab_=x;
+            drag_scroll_=list_panel_box_.w;
+        } else if (press_.part==Part::scroll) {
             if (thumb_.contains(x,y)) {
                 dragging_=true; drag_y_=y; drag_scroll_=scroll_;
             } else scroll(scroll_+(y<thumb_.y?-1.f:1.f)*list_box_.h*.88f);
@@ -592,16 +803,24 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP:
         if (down_) {
             const auto clicked = press_;
-            const bool invoke=!dragging_ && clicked.same(hit(x,y));
-            down_=dragging_=false;
+            const bool invoke=!dragging_ && !resizing_list_ && clicked.same(hit(x,y));
+            down_=dragging_=resizing_list_=false;
             ReleaseCapture();
-            if (invoke) click(clicked,false,(wp & MK_CONTROL)!=0);
+            if (invoke) click(clicked,false,(wp & MK_CONTROL)!=0,(wp & MK_SHIFT)!=0);
             if (awaiting_) accept();
         }
         return 0;
-    case WM_CAPTURECHANGED: down_=dragging_=false; return 0;
+    case WM_CAPTURECHANGED:
+        if (dragging_ || resizing_list_) redraw_body();
+        down_=dragging_=resizing_list_=false; return 0;
     case WM_MOUSEWHEEL:
-        if (modal()) turn_page(GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1);
+        hide_tip();
+        if (modal()) {
+            page_wheel_+=GET_WHEEL_DELTA_WPARAM(wp);
+            const auto steps=page_wheel_/WHEEL_DELTA;
+            page_wheel_%=WHEEL_DELTA;
+            if (steps) turn_page(-steps);
+        }
         else if (view()) scroll(scroll_ - GET_WHEEL_DELTA_WPARAM(wp)/120.f * item_height_ * 3);
         return 0;
     case WM_XBUTTONUP: if (!modal()) move_history(GET_XBUTTON_WPARAM(wp)==XBUTTON1 ? -1:1); return TRUE;
@@ -611,6 +830,7 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
+        hide_tip();
         if (key(wp)) return 0;
         break;
     case WM_DROPFILES: {
@@ -618,21 +838,20 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         std::wstring path(DragQueryFileW(drop,0,nullptr,0)+1,L'\0');
         path.resize(DragQueryFileW(drop,0,path.data(),static_cast<UINT>(path.size())));
         DragFinish(drop);
-        const auto attr=GetFileAttributesW(path.c_str());
-        if (attr!=INVALID_FILE_ATTRIBUTES && (attr&FILE_ATTRIBUTE_DIRECTORY)) open(std::move(path));
-        else toast(L"请拖入文件夹或磁盘");
+        resolve_path(std::move(path),false);
         return 0;
     }
     case WM_CLOSE:
-        if (choosing_ || busy()) {
+        if (shell_action_!=FolderAction::idle || busy()) {
             closing_=true;
             if (busy()) task_->progress.cancel = true;
-            if (choosing_) picker_->dismiss();
+            if (shell_action_!=FolderAction::idle) picker_->dismiss();
             SetTimer(hwnd_,close_timer,150,nullptr);
             return 0;
         }
         DestroyWindow(hwnd_); return 0;
     case WM_DESTROY:
+        hide_tip();
         clipboard_.stop();
         watcher_.reset();
         picker_.reset();
@@ -648,7 +867,7 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const auto com = CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
-    INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES|ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
     int status=1;
     try {

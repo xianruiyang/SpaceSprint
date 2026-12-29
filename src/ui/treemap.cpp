@@ -158,7 +158,7 @@ void draw_title(Canvas& c, const Row& r, Box bounds, Color fg, Color secondary,
             c.text(label, {left, title_y + height, bounds.w - padding*2, size + 6}, size, secondary, weight);
     }
     if (r.kind == Kind::others && bounds.w >= 142 && bounds.h >= 113) {
-        const auto label = L"查看 " + count_text(r.members) + L" 项";
+        const auto label = (bounds.w >= 250 ? L"查看全部 " : L"查看 ") + count_text(r.members) + L" 项";
         const auto w = (std::min)(bounds.w - 2*padding, c.width(label,14,600)+42);
         const Box button{left,bounds.bottom()-padding-32,w,32};
         c.fill(button, paper, 6);
@@ -166,6 +166,34 @@ void draw_title(Canvas& c, const Row& r, Box bounds, Color fg, Color secondary,
         c.icon(Icon::chevron,button.right()-14,button.cy(),15,teal,1.8f);
     } else if (r.kind == Kind::others && bounds.w >= 108) marker(c,bounds,false);
     if (checked) marker(c, bounds, true);
+}
+
+void draw_group_preview(Canvas& c, const Tile& group, Box b, SortBy sort, std::uint64_t total,
+                        std::vector<Hit>& hits, const Hit& hover) {
+    if (b.w < 274 || b.h < 195 || group.children.empty()) return;
+    constexpr float pad = 14;
+    const auto space = b.h - 151;
+    const auto count = (std::min)(group.children.size(), static_cast<std::size_t>(space / 36));
+    const auto step = (std::min)(46.f, space / static_cast<float>(count));
+    const Box label{b.x+pad,b.y+68,b.w-2*pad,25};
+    c.text(L"组内较大项目",label,13,0xe6f1f4,600);
+    if (total && total != unknown) {
+        wchar_t share[40]{};
+        swprintf_s(share,L"占本层 %.1f%%",100.0 * quantity(group.item.size,sort) / total);
+        c.text(share,label,13,0xe6f1f4,500,Align::right);
+    }
+    for (std::size_t i=0; i<count; ++i) {
+        const auto& row=group.children[i].item;
+        const Box line{label.x,label.bottom()+4+step*static_cast<float>(i),label.w,step-4};
+        const bool hot=hover.part==Part::group_entry && hover.row.path==row.path;
+        c.fill(line,hot?0x345766:0x526978,5);
+        c.icon(row.kind==Kind::folder ? Icon::folder : Icon::file,line.x+19,line.cy(),16,0xbcece6);
+        c.text(row.name,{line.x+36,line.y,line.w-154,line.h},14,paper,500);
+        c.text(size_text(quantity(row.size,sort)),{line.right()-115,line.y,88,line.h},
+               13,0xe6f1f4,500,Align::right);
+        c.icon(Icon::chevron,line.right()-14,line.cy(),14,hot?mint:0xbcd3db);
+        hits.push_back({line,Part::group_entry,row,group.item.others_limit,L"在「其他项目」完整列表中定位这一项"});
+    }
 }
 } // namespace
 
@@ -198,7 +226,7 @@ void draw_treemap(Canvas& c, const View& view, const MemberSlice& members, Box b
                 (hover.part == Part::list_item && within(hover.row.path, r.path));
             const bool hot = hover.part == Part::tile && hover.index == i;
             const Color base = aggregate(r) ? 0x647989 : group_color(members.first+i);
-            const bool inset = !tile.children.empty() && b.w >= 112 && b.h >= 117 &&
+            const bool inset = r.kind == Kind::folder && !tile.children.empty() && b.w >= 112 && b.h >= 117 &&
                 b.w*b.h >= 25600;
             const auto strength = hot || selected ? .1f : 0.f;
             const Color title = mix(base, navy, .09f);
@@ -264,6 +292,8 @@ void draw_treemap(Canvas& c, const View& view, const MemberSlice& members, Box b
             } else {
                 const float fs = b.w > 235 && b.h > 120 ? 21.f : b.w > 115 && b.h > 62 ? 16.f : 13.f;
                 draw_title(c, r, b, paper, 0xecf5f7, value(r), fs, false, marked);
+                if (r.kind == Kind::others)
+                    draw_group_preview(c,tile,b,view.query.sort,quantity(view.scope.unique,view.query.sort),hits,hover);
             }
             if ((selected || related || hot) && b.w > 11 && b.h > 11) {
                 c.border(b.inset(1), (selected || related) ? 0x0d3443 : 0xcafcf1, radius, 2);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
@@ -42,9 +43,20 @@ void Canvas::begin(HDC dc, RECT area, float scale) {
         check(target_->CreateSolidColorBrush(D2D1::ColorF(0u), brush_.GetAddressOf()));
         target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     }
+    // DirectWrite snaps glyphs against the DIP origin as well as the pixel
+    // grid. Expand the backing surface to an origin shared by both grids.
+    // The paint DC still clips the copy to the actual damaged rectangle.
+    const auto dpi = std::lround(96.f * scale);
+    const auto step = dpi / std::gcd(dpi, 96L);
+    area.left -= area.left % step;
+    area.top -= area.top % step;
     target_->SetDpi(96.f * scale, 96.f * scale);
     check(target_->BindDC(dc, &area));
     target_->BeginDraw();
+    // The backing bitmap only covers the invalidated pixels. Draw in the
+    // same client coordinates as a full frame, including at fractional DPI.
+    target_->SetTransform(D2D1::Matrix3x2F::Translation(
+        -static_cast<float>(area.left) / scale, -static_cast<float>(area.top) / scale));
     target_->Clear(D2D1::ColorF(ground));
 }
 

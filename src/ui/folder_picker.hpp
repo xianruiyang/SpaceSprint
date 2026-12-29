@@ -16,12 +16,14 @@ struct PickedFolder {
     std::wstring path;
 };
 
+enum class FolderAction { idle, choose, resolve, locate };
+
 // A long-lived STA owns the Shell dialog. Its COM objects never cross threads.
 class FolderPicker {
 public:
     explicit FolderPicker(HWND owner);
     ~FolderPicker();
-    void show();
+    void submit(FolderAction action, std::wstring path = {});
     void dismiss();
     PickedFolder take();
 private:
@@ -30,6 +32,8 @@ private:
     std::atomic_bool stop_{false};
     std::atomic<DWORD> tid_{0};
     std::mutex mutex_;
+    FolderAction action_ = FolderAction::idle;
+    std::wstring path_;
     PickedFolder result_;
     std::thread worker_;
     void run();

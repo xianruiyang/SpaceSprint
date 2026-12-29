@@ -27,7 +27,8 @@ bool Window::cleanup_footer() {
             finishing ? L"正在核对操作结果…" :
             permanent ? L"正在永久删除" : L"正在移入回收站";
         c.icon(preparing?Icon::list:permanent?Icon::erase:Icon::bin,34,center,21,color);
-        c.text(title,{56,y,242,53},15,ink,600);
+        c.text(title,{56,y+4,210,24},14,ink,600);
+        c.text(compact_path(task_->root,29),{56,y+26,210,23},12,muted);
         if (total) {
             const Box track{272,center-3,width_-640,6};
             c.fill(track,0xe5ecee,3);
@@ -86,10 +87,11 @@ void Window::cleanup_panel(bool interior) {
     const bool permanent = (preview?plan->mode:report->mode)==cleanup::Mode::permanent;
     const auto count = preview ? plan->items.size() : report->items.size();
     const auto active = preview ? plan->eligible : report->succeeded;
-    const bool retry = report && (report->failed || report->cancelled) && report->root==root_;
-    const auto color = preview ? (permanent?red:teal) : (retry ? amber:teal);
-    const auto background = preview && permanent ? 0xffeff0u : retry ? 0xfff3e4u : 0xdff5edu;
-    const auto icon = preview ? (permanent?Icon::erase:Icon::bin) : (retry?Icon::warning:Icon::check);
+    const bool has_problem=preview ? plan->eligible<count : report->failed || report->cancelled;
+    const bool retry = report && has_problem && report->root==root_;
+    const auto color = preview ? (permanent?red:teal) : (has_problem ? amber:teal);
+    const auto background = preview && permanent ? 0xffeff0u : !preview && has_problem ? 0xfff3e4u : 0xdff5edu;
+    const auto icon = preview ? (permanent?Icon::erase:Icon::bin) : (has_problem?Icon::warning:Icon::check);
     const auto b = panel_bounds();
     const auto w = b.w;
     const auto x=b.x+28, y=b.y, right=b.right()-28, inner=w-56;
@@ -108,6 +110,9 @@ void Window::cleanup_panel(bool interior) {
                 : std::wstring(L"没有可处理的项目")) :
         std::wstring(permanent?L"永久删除结果":L"回收站处理结果");
     c.text(title,{x+63,y+18,inner-116,35},22,ink,650);
+    if (report && report->root!=root_) {
+        c.text(compact_path(report->root,42),{x+300,y+19,inner-350,32},13,muted,500,Align::right);
+    }
     std::wstring subtitle;
     if (preview) {
         subtitle = permanent ? L"跳过回收站，删除后无法撤销。请核对下方路径。" :
@@ -146,16 +151,31 @@ void Window::cleanup_panel(bool interior) {
     const auto row_top = y+211;
     const auto list_bottom = b.bottom()-127;
     const auto row_h=43.f;
+    const auto first_visible=page_*per_page_;
     per_page_=static_cast<std::size_t>((std::max)(1.f,std::floor((list_bottom-row_top)/row_h)));
+    page_=problem_.value_or(first_visible)/per_page_;
     const auto pages=(std::max)(std::size_t{1},(count+per_page_-1)/per_page_);
     page_=(std::min)(page_,pages-1);
     auto subject = L"处理清单  ·  "+count_text(count)+L" 项";
     if (preview && plan->eligible<count) subject+=L"    跳过 "+count_text(count-plan->eligible)+L" 项";
-    c.text(subject,{x,y+174,inner-192,36},14,ink,600);
+    const float nav_width=pages>1?329.f:0.f;
+    c.text(subject,{x,y+174,inner-nav_width-(has_problem?118.f:0.f),36},14,ink,600);
+    if (has_problem) {
+        const Box jump{right-nav_width-112,y+178,105,28};
+        c.fill(jump,hover_.part==Part::next_problem?0xffe4bd:0xfff3e4,5);
+        c.text(L"下一处异常  F3",jump,12.5f,amber,600,Align::center);
+        add(jump,Part::next_problem);
+    }
     if (pages>1) {
-        small_button({right-153,y+178,28,28},Part::previous_page,Icon::previous,L"上一页",page_>0);
+        const Box track{right-315,y+181,124,22};
+        const auto progress=static_cast<float>(page_)/static_cast<float>(pages-1);
+        c.fill({track.x,track.cy()-2,track.w,4},0xdde9e9,2);
+        c.fill({track.x,track.cy()-2,track.w*progress,4},teal,2);
+        c.circle(track.x+track.w*progress,track.cy(),hover_.part==Part::page_track?6.f:5.f,teal);
+        add(track,Part::page_track,L"拖动快速翻页  ·  Home / End 跳到首尾",pages);
+        small_button({right-176,y+178,28,28},Part::previous_page,Icon::previous,L"上一页",page_>0);
         small_button({right-26,y+178,28,28},Part::next_page,Icon::next,L"下一页",page_+1<pages);
-        c.text(count_text(page_+1)+L" / "+count_text(pages),{right-124,y+174,98,36},13,muted,500,Align::center);
+        c.text(count_text(page_+1)+L" / "+count_text(pages),{right-148,y+174,122,36},13,muted,500,Align::center);
     }
     for (auto i=page_*per_page_;i<(std::min)(count,(page_+1)*per_page_);++i) {
         const auto top=row_top+static_cast<float>(i%per_page_)*row_h;
@@ -172,10 +192,14 @@ void Window::cleanup_panel(bool interior) {
         else state = permanent?L"已永久删除":L"已移入回收站";
         const auto state_width=(std::min)((std::max)(107.f,c.width(state,13,500)+5),295.f);
         const auto path_width=inner-state_width-52;
+        const Box line{x,top,inner,row_h};
+        if (problem_==i) c.fill(line,0xfff1dc,5);
+        else if (hover_.part==Part::manifest_row && hover_.index==i) c.fill(line,0xf2f8f7,5);
         c.line(x,top,right,top,0xe5edef);
         c.icon(directory?Icon::folder:Icon::file,x+11,top+row_h/2,19,ok?teal:amber,1.5f);
         auto name=preview ? plan->path(plan->items[i]) : report->items[i].target.path;
         if (!preview && !ok && !report->items[i].problem_path.empty()) name=report->items[i].problem_path;
+        add(line,Part::manifest_row,name+L"\n"+state,i);
         if (c.width(name,14,500)>path_width)
             name=compact_path(name,static_cast<std::size_t>(path_width/8.f));
         c.text(name,{x+31,top,path_width,row_h},14,ink,500);

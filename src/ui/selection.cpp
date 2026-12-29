@@ -81,9 +81,10 @@ bool sort_paths(const DirectRows& rows, std::vector<Index>& order, Cancel cancel
 } // namespace
 
 struct Selection::State {
-    // Only the list visible at Ctrl+A belongs to this set. Individual
-    // additions in other folders or after the selection live in extra.
+    // Ranges share the original list just like Ctrl+A. Avoid building a
+    // table of full paths or an exclusion mask while extending a range.
     std::shared_ptr<const DirectRows> bulk;
+    std::size_t begin = 0, end = none;
     std::size_t count = 0;
     std::vector<bool> excluded;
     std::map<std::wstring, Identity, std::less<>> extra;
@@ -92,8 +93,12 @@ struct Selection::State {
         return bulk ? bulk->find(bulk->leaf(path)) : none;
     }
 
+    bool covers(Index i) const {
+        return i != none && i >= begin && i < end;
+    }
+
     bool selected(Index i) const {
-        return i != none && (excluded.empty() || !excluded[i]);
+        return covers(i) && (excluded.empty() || !excluded[i]);
     }
 
     void drop_bulk() {
@@ -131,14 +136,22 @@ bool Selection::contains(const Row& row) const {
 }
 
 void Selection::select_all(const View& view) {
-    if (!view.row_count()) { clear(); return; }
+    select_range(view,0,view.row_count());
+}
+
+void Selection::select_range(const View& view, std::size_t first, std::size_t last) {
+    last = (std::min)(last,view.row_count());
+    if (first >= last) { clear(); return; }
     auto next = std::make_shared<State>();
     if (view.direct) {
         next->bulk = view.direct;
-        next->count = view.direct->size();
+        next->begin = first;
+        next->end = last;
+        next->count = last-first;
     } else {
         // Ranking and small lists have bounded row counts.
-        for (const auto& row : view.rows) {
+        for (auto i = first; i < last; ++i) {
+            const auto& row = view.rows[i];
             if (row.path.empty() || (row.kind != Kind::folder && row.kind != Kind::file)) continue;
             next->extra.try_emplace(row.path, Identity{row.id, row.volume_serial, row.kind});
         }
@@ -156,7 +169,7 @@ void Selection::toggle(const Row& row) {
         if (same) return;
     }
     const auto pos = s.find(row.path);
-    if (pos != none && identity(*s.bulk, pos) == id) {
+    if (s.covers(pos) && identity(*s.bulk, pos) == id) {
         if (s.selected(pos)) s.exclude(pos);
         else { s.excluded[pos] = false; ++s.count; }
     } else {
@@ -213,18 +226,19 @@ bool Selection::visit_entries(const std::function<bool(const detail::SelectedPat
                 if (!emit_extra()) return false;
             return visitor({path,item.id,pool.volume,item.folder != none,share ? &pool.names : nullptr,item.offset});
         };
+        const auto end = (std::min)(s.end,rows.size());
         if (path_order) {
             // Preserve clipboard ordering with just indices, not full paths.
             std::vector<Index> order;
             order.reserve(s.count);
-            for (Index i = 0; i < rows.size(); ++i) {
+            for (auto i = static_cast<Index>(s.begin); i < end; ++i) {
                 if (cancelled()) return false;
                 if (s.selected(i)) order.push_back(i);
             }
             if (!sort_paths(rows,order,cancelled)) return false;
             for (auto i : order) if (cancelled() || !emit_row(i)) return false;
         } else {
-            for (Index i = 0; i < rows.size(); ++i)
+            for (auto i = static_cast<Index>(s.begin); i < end; ++i)
                 if (cancelled() || (s.selected(i) && !emit_row(i))) return false;
         }
     }

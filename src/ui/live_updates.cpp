@@ -32,7 +32,7 @@ void Window::watch_event() {
     const bool first = starting_watch_;
     if (event.error) {
         watch_error_ = event.error;
-        toast(L"实时更新不可用，点击右上角的「重新连接」重试。错误 " + std::to_wstring(event.error));
+        toast(L"实时更新不可用，点击右上角的「重新连接」重试。错误 " + std::to_wstring(event.error),Icon::warning);
     }
     if (first && (event.ready || event.error)) {
         // Subscribe before enumeration so a change during a long first scan

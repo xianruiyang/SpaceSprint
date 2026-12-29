@@ -79,6 +79,7 @@ public:
     bool contains(const Row& row) const;
     void clear() { state_.reset(); }
     void select_all(const View& view);
+    void select_range(const View& view, std::size_t first, std::size_t last);
     void toggle(const Row& row);
     void erase(const std::wstring& path, bool descendants = false);
     // Only explicit copy and cleanup need full paths. Stop when visitor returns false.

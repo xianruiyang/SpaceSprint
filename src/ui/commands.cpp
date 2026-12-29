@@ -1,7 +1,7 @@
 #include "window.hpp"
 
 #include <Windows.h>
-#include <shlobj.h>
+#include <commctrl.h>
 
 #include <algorithm>
 #include <cmath>
@@ -39,23 +39,103 @@ POINT below(HWND w, const Box& box, float scale) {
 }
 
 void Window::choose() {
-    if (choosing_ || closing_ || modal()) return;
-    choosing_ = true;
-    picker_->show();
+    if (shell_action_!=FolderAction::idle || closing_ || modal()) return;
+    end_address();
+    shell_action_=FolderAction::choose;
+    picker_->submit(shell_action_);
+    redraw();
+}
+
+void Window::begin_address(std::wstring path) {
+    if (modal() || closing_) return;
+    hide_tip();
+    if (!entering_path_) {
+        entering_path_=true;
+        if (path.empty()) path=view()?view()->location:root_;
+        SetWindowTextW(address_,path.c_str());
+        layout_edit();
+        redraw();
+    }
+    SetFocus(address_);
+    SendMessageW(address_,EM_SETSEL,0,-1);
+}
+
+void Window::end_address() {
+    if (!entering_path_) return;
+    entering_path_=false;
+    address_error_.clear();
+    if (shell_action_==FolderAction::resolve) {
+        discard_resolution_=true;
+        picker_->dismiss();
+    }
+    if (GetFocus()==address_) SetFocus(hwnd_);
+    ShowWindow(address_,SW_HIDE);
+    SendMessageW(address_,EM_SETREADONLY,FALSE,0);
+    redraw();
+}
+
+void Window::submit_address() {
+    std::wstring path(GetWindowTextLengthW(address_)+1,L'\0');
+    path.resize(GetWindowTextW(address_,path.data(),static_cast<int>(path.size())));
+    const auto first=path.find_first_not_of(L" \t\r\n\"");
+    if (first==path.npos) {
+        address_error_=L"请输入要扫描的文件夹路径或盘符";
+        redraw();
+        SetFocus(address_);
+        return;
+    }
+    path=path.substr(first,path.find_last_not_of(L" \t\r\n\"")-first+1);
+    if (path.find(L'%')!=path.npos) {
+        const auto n=ExpandEnvironmentStringsW(path.c_str(),nullptr,0);
+        if (n) {
+            std::wstring expanded(n,L'\0');
+            const auto size=ExpandEnvironmentStringsW(path.c_str(),expanded.data(),n);
+            if (size && size<=n) { expanded.resize(size-1); path=std::move(expanded); }
+        }
+    }
+    resolve_path(std::move(path),true);
+}
+
+void Window::resolve_path(std::wstring path,bool from_edit) {
+    if (modal() || closing_ || shell_action_!=FolderAction::idle) return;
+    if (from_edit) SendMessageW(address_,EM_SETREADONLY,TRUE,0);
+    else end_address();
+    address_error_.clear();
+    discard_resolution_=false;
+    shell_action_=FolderAction::resolve;
+    picker_->submit(shell_action_,std::move(path));
     redraw();
 }
 
 void Window::picker_done() {
     auto result = picker_->take();
-    choosing_ = false;
+    const auto action=std::exchange(shell_action_,FolderAction::idle);
     if (closing_) { PostMessageW(hwnd_, WM_CLOSE, 0, 0); return; }
-    if (SUCCEEDED(result.status) && !result.path.empty()) open(std::move(result.path));
+    if (action==FolderAction::locate) {
+        if (FAILED(result.status)) toast(L"无法定位此项目，路径可能已变化。",Icon::warning);
+        return;
+    }
+    if (action==FolderAction::resolve && discard_resolution_) { redraw(); return; }
+    if (SUCCEEDED(result.status) && !result.path.empty()) {
+        end_address();
+        open(std::move(result.path));
+    } else if (action==FolderAction::resolve) {
+        const auto message=result.status==HRESULT_FROM_WIN32(ERROR_DIRECTORY)?L"这是文件，请指定它所在的文件夹。":
+            result.status==HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)?L"没有权限访问此目录。":
+            L"找不到或无法访问该目录，请检查路径。";
+        if (entering_path_) {
+            address_error_=message;
+            SendMessageW(address_,EM_SETREADONLY,FALSE,0);
+            SetFocus(address_);
+        } else toast(message,Icon::warning);
+    }
     else if (result.status != HRESULT_FROM_WIN32(ERROR_CANCELLED))
-        toast(L"无法打开文件夹选择器，可将目录拖入窗口。");
+        toast(L"无法打开文件夹选择器，可将目录拖入窗口。",Icon::warning);
     redraw();
 }
 
 UINT Window::popup(HMENU m, POINT p) {
+    hide_tip();
     menu_=true;
     const auto pick=TrackPopupMenu(m,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,p.x,p.y,0,hwnd_,nullptr);
     DestroyMenu(m);
@@ -73,10 +153,23 @@ void Window::sources(const Box& box) {
         menu_item(m,static_cast<UINT>(100+i),label);
     }
     if (!paths.empty()) AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+    const auto recent=recent_;
+    if (!recent.empty()) {
+        menu_item(m,0,L"本次打开的目录",false);
+        for (std::size_t i=0;i<recent.size();++i) {
+            auto name=compact_path(recent[i],80);
+            for (auto pos=name.find(L'&');pos!=name.npos;pos=name.find(L'&',pos+2)) name.insert(pos,1,L'&');
+            menu_item(m,static_cast<UINT>(200+i),name);
+        }
+        AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+    }
     menu_item(m,1,L"选择文件夹…\tCtrl+O");
+    menu_item(m,2,L"输入路径…\tCtrl+L");
     const auto id=popup(m,below(hwnd_,box,scale_));
     if (id==1) choose();
-    if (id>=100 && id<paths.size()+100) open(paths[id-100]);
+    else if (id==2) begin_address();
+    else if (id>=100 && id<paths.size()+100) resolve_path(paths[id-100],false);
+    else if (id>=200 && id<recent.size()+200) resolve_path(recent[id-200],false);
 }
 
 void Window::crumbs(const Box& box) {
@@ -90,6 +183,7 @@ void Window::crumbs(const Box& box) {
 }
 
 void Window::selection_changed() {
+    pending_result_=ResultAction::none;
     // Only a pending scan can publish a reconciled selection. The common
     // idle key path does not have to lock the worker's request queue.
     if (updating_ || frame_.scanning) session_->change_selection(marks_);
@@ -102,17 +196,78 @@ void Window::toggle(const Row& row) {
     select(row);
 }
 
-void Window::select(const Row& row) {
+void Window::select(const Row& row,bool extending) {
+    if (!extending) range_anchor_.reset();
+    pending_result_=ResultAction::none;
     focus_=row;
     receipt_bar_=false;
     notice_.clear();
-    redraw();
+    redraw_body();
+}
+
+void Window::extend_selection(const Row& row) {
+    const auto* v=view();
+    if (!v) return;
+    const auto target=v->find_row(row.path);
+    if (target>=v->row_count()) return;
+    if (!range_anchor_) range_anchor_=focus_.value_or(row);
+    auto first=v->find_row(range_anchor_->path);
+    if (first<v->row_count()) {
+        const auto actual=v->row_at(first);
+        if (actual.id!=range_anchor_->id || actual.volume_serial!=range_anchor_->volume_serial ||
+            actual.kind!=range_anchor_->kind) first=v->row_count();
+    }
+    if (first==v->row_count()) { range_anchor_=row; first=target; }
+    marks_.select_range(*v,(std::min)(first,target),(std::max)(first,target)+1);
+    selection_changed();
+    select(row,true);
+}
+
+bool Window::results_current() const {
+    const auto* v=view();
+    return v && v->query.filter==query_.filter && v->query.ranking==query_.ranking &&
+        v->query.sort==query_.sort && v->query.others_limit==query_.others_limit &&
+        v->location==query_.location;
+}
+
+void Window::select_results(ResultAction action) {
+    const auto* v=view();
+    if (!results_current()) {
+        if (action==ResultAction::all && pending_result_!=action) {
+            focus_.reset();
+            marks_.clear();
+            selection_changed();
+            redraw_body();
+        }
+        pending_result_=action;
+        return;
+    }
+    pending_result_=ResultAction::none;
+    if (action==ResultAction::all) {
+        marks_.select_all(*v);
+        selection_changed();
+        focus_.reset();
+        range_anchor_.reset();
+        receipt_bar_=false;
+        notice_.clear();
+        if (marks_.empty()) toast(L"当前列表没有可选项目");
+        else redraw_body();
+    } else if (v->row_count()) {
+        scroll_=0;
+        select(v->row_at(0));
+    } else if (frame_.scanning) pending_result_=action;
+}
+
+void Window::reveal_row(std::size_t index) {
+    const auto top=static_cast<float>(index)*item_height_;
+    if (top<scroll_) scroll(top);
+    else if (top+item_height_>scroll_+list_box_.h) scroll(top+item_height_-list_box_.h);
 }
 
 void Window::activate(const Row& row) {
     if (row.kind==Kind::folder) navigate(row.path);
     else if (row.kind==Kind::file) {
-        if (view() && view()->query.others_limit) show_item(row);
+        if (view() && !view()->query.ranking && parent_of(row.path)==view()->location) show_item(row);
         else navigate(parent_of(row.path),row.path);
     }
     else {
@@ -122,14 +277,9 @@ void Window::activate(const Row& row) {
 }
 
 void Window::show_item(const Row& row) {
-    if (row.path.empty()) return;
-    PIDLIST_ABSOLUTE item{};
-    HRESULT hr=SHParseDisplayName(row.path.c_str(),nullptr,&item,0,nullptr);
-    if (SUCCEEDED(hr)) {
-        hr=SHOpenFolderAndSelectItems(item,0,nullptr,0);
-        CoTaskMemFree(item);
-    }
-    if (FAILED(hr)) toast(L"无法定位此项目，路径可能已变化。");
+    if (row.path.empty() || shell_action_!=FolderAction::idle) return;
+    shell_action_=FolderAction::locate;
+    picker_->submit(shell_action_,row.path);
 }
 
 void Window::copy(bool selection) {
@@ -140,8 +290,8 @@ void Window::copy(bool selection) {
     if (!focus_ && !view()) return;
     const auto& path = focus_ ? focus_->path : view()->location;
     if (path.empty()) return;
-    try { toast(clipboard_.single(hwnd_,path),true); }
-    catch (...) { toast(L"无法分配剪贴板空间"); }
+    try { toast(clipboard_.single(hwnd_,path),Icon::copy,true); }
+    catch (...) { toast(L"无法分配剪贴板空间",Icon::warning); }
 }
 
 void Window::start_copy(Clipboard::Source source, std::wstring notice) {
@@ -149,7 +299,7 @@ void Window::start_copy(Clipboard::Source source, std::wstring notice) {
         clipboard_.request(hwnd_,std::move(source),std::move(notice));
         notice_.clear();
         redraw_status();
-    } catch (...) { toast(L"无法启动复制任务"); }
+    } catch (...) { toast(L"无法启动复制任务",Icon::warning); }
 }
 
 void Window::details() {
@@ -177,19 +327,18 @@ void Window::details() {
 
 void Window::help() {
     MessageBoxW(hwnd_,
-        L"双击目录进入，双击文件定位到所在目录。右键可打开位置或复制路径。\n"
-        L"单击「其他项目」展开明细。滚轮连续浏览，Home / End 跳到首尾。\n"
-        L"左侧跟随右侧列表，双击其中的文件可在资源管理器中定位。\n"
-        L"Ctrl + 单击或空格键可跨目录多选，Ctrl + C 复制路径。\n\n"
-        L"Ctrl + O    选择目录\nCtrl + F    筛选右侧列表\n"
-        L"Alt + ← / →    回退或前进\nBackspace    回到上层\n"
-        L"F5    重新扫描根目录\nShift + F5    只刷新当前子树\nEsc    清除筛选或选择\n\n"
-        L"筛选示例   *.zip >100 MiB    或    \"project files\" >=10MB\n"
-        L"多个条件须同时命中。「其他项目」中两侧同步筛选。\n\n"
-        L"Ctrl + A  选择右侧全部匹配项（含屏幕外的项目，排行最多 100 项）\n"
-        L"Delete  预览移入回收站    Shift + Delete  预览永久删除\n"
-        L"两种操作均需点击确认。永久删除无法撤销。\n"
-        L"默认监听当前扫描范围的外部变更，可点「实时更新」暂停。",
+        L"Ctrl + L 输入目录路径    Ctrl + O 选择目录    Ctrl + F 筛选\n"
+        L"筛选示例    *.zip >100 MiB    或    \"project files\" >=10MB\n"
+        L"按 Enter 或 ↓ 选中首项，Esc 清空筛选。悬停查看完整路径。\n\n"
+        L"双击目录进入，Alt + ← / → 后退或前进，Backspace 回到上层。\n"
+        L"单击「其他项目」连续浏览，Home / End 跳到首尾。\n"
+        L"拖动中间分隔线调整列表宽度，双击恢复默认宽度。\n"
+        L"F5 重新扫描根目录，Shift + F5 刷新当前子树。\n\n"
+        L"Shift + 单击或方向键连续选择，Ctrl + 单击或空格跨目录勾选。\n"
+        L"Ctrl + A 选中全部匹配行（含屏幕外的行，排行最多 100 项）。\n"
+        L"Ctrl + C 复制路径或完整清单，Esc 清空选择或取消预览。\n"
+        L"Delete 预览回收，Shift + Delete 预览永久删除。永久删除不可撤销。\n"
+        L"Ctrl + H 打开清理记录。拖动页码旁的滑条快速翻页，F3 查看异常。",
         L"使用帮助 · SpaceSprint",MB_OK|MB_ICONINFORMATION);
 }
 
@@ -202,34 +351,60 @@ Hit Window::hit(float x, float y) const {
 void Window::hover(float x, float y) {
     auto h=hit(x,y);
     if (hover_.same(h)) return;
+    hide_tip();
     const auto caption = [](Part p) {
         return p==Part::close || p==Part::minimize || p==Part::maximize;
     };
     const bool panel = modal() && !caption(hover_.part) && !caption(h.part);
+    const bool footer_only=hover_.bounds.y>=height_-53 && h.bounds.y>=height_-53;
+    const bool body_only=(hover_.part==Part::empty || hover_.bounds.y>=64) &&
+                         (h.part==Part::empty || h.bounds.y>=64);
     hover_=std::move(h);
-    SetCursor(LoadCursorW(nullptr,hover_.part!=Part::empty && hover_.part!=Part::scroll ? IDC_HAND:IDC_ARROW));
-    if (panel) redraw_status();
+    const auto part=hover_.part;
+    if (part==Part::list_item || part==Part::mark || part==Part::tile || part==Part::group_entry ||
+        part==Part::manifest_row || part==Part::address) SetTimer(hwnd_,tip_timer,550,nullptr);
+    const auto hand=part!=Part::empty && part!=Part::scroll && part!=Part::manifest_row;
+    SetCursor(LoadCursorW(nullptr,part==Part::divider?IDC_SIZEWE:hand?IDC_HAND:IDC_ARROW));
+    if (panel || footer_only) redraw_status();
+    else if (body_only) redraw_body();
     else redraw();
 }
 
 void Window::scroll(float offset) {
     const auto next=std::clamp(offset,0.f,max_scroll_);
     if (next==scroll_) return;
+    hide_tip();
+    const bool linked=hover_.part!=Part::empty && hover_.part!=Part::scroll;
     scroll_=next;
     hover_={};
-    redraw();
+    if (linked) redraw();
+    else redraw_list();
 }
 
 void Window::context(POINT screen) {
     if (!view() || modal()) return;
-    if (screen.x==-1 && screen.y==-1) screen=below(hwnd_,{list_box_.x,list_box_.y,0,16},scale_);
+    const bool keyboard=screen.x==-1 && screen.y==-1;
+    if (keyboard) screen=below(hwnd_,{list_box_.x,list_box_.y,0,16},scale_);
     auto pt=screen;
     ScreenToClient(hwnd_, &pt);
-    const auto h=hit(pt.x/scale_,pt.y/scale_);
-    if (h.part==Part::tile && h.row.kind==Kind::others) {
+    auto h=hit(pt.x/scale_,pt.y/scale_);
+    if (keyboard) {
+        h={};
+        if (focus_) {
+            h.part=Part::list_item;
+            h.row=*focus_;
+            for (const auto& visible:hits_) {
+                if (visible.part==Part::list_item && visible.row.path==focus_->path) {
+                    screen=below(hwnd_,visible.bounds,scale_);
+                    break;
+                }
+            }
+        }
+    }
+    if ((h.part==Part::tile && h.row.kind==Kind::others) || h.part==Part::group_entry) {
         auto menu=CreatePopupMenu();
-        menu_item(menu,1,L"查看其他项目明细");
-        if (popup(menu,screen)==1) activate(h.row);
+        menu_item(menu,1,h.part==Part::group_entry?L"在其他项目中定位":L"查看其他项目明细");
+        if (popup(menu,screen)==1) click(h,false,false);
         return;
     }
     const bool item=(h.part==Part::tile||h.part==Part::list_item||h.part==Part::mark) &&
@@ -238,7 +413,7 @@ void Window::context(POINT screen) {
     if (item) select(target);
     auto m=CreatePopupMenu();
     if (item) {
-        if (target.kind==Kind::folder || !view()->query.others_limit)
+        if (target.kind==Kind::folder || view()->query.ranking || parent_of(target.path)!=view()->location)
             menu_item(m,1,target.kind==Kind::folder ? L"进入目录\tEnter":L"在图中定位\tEnter");
         menu_item(m,2,marks_.contains(target)?L"取消勾选\tSpace":L"加入选择\tSpace");
         AppendMenuW(m,MF_SEPARATOR,0,nullptr);
@@ -258,15 +433,21 @@ void Window::context(POINT screen) {
     if (action==1) activate(target);
     else if (action==2) toggle(target);
     else if (action==3) show_item(target);
-    else if (action==4) { select(target); copy(false); }
+    else if (action==4) {
+        try { toast(clipboard_.single(hwnd_,target.path),Icon::copy,true); }
+        catch (...) { toast(L"无法分配剪贴板空间",Icon::warning); }
+    }
     else if (action==5) rescan_here();
     else if (action==6 || action==7)
         prepare_cleanup(action==6?cleanup::Mode::recycle:cleanup::Mode::permanent, false, batch?nullptr:&target);
 }
 
-void Window::click(const Hit& h, bool twice, bool ctrl) {
+void Window::click(const Hit& h, bool twice, bool ctrl, bool shift) {
     if (cleanup_click(h.part)) return;
     switch(h.part) {
+    case Part::address: begin_address(); break;
+    case Part::submit_address: submit_address(); break;
+    case Part::cancel_address: end_address(); break;
     case Part::watch: toggle_watch(); break;
     case Part::minimize: ShowWindow(hwnd_,SW_MINIMIZE); break;
     case Part::maximize: ShowWindow(hwnd_,IsZoomed(hwnd_)?SW_RESTORE:SW_MAXIMIZE); break;
@@ -284,9 +465,13 @@ void Window::click(const Hit& h, bool twice, bool ctrl) {
     case Part::details: details(); break;
     case Part::help: help(); break;
     case Part::allocated: case Part::logical:
+        if ((query_.sort==SortBy::allocated)==(h.part==Part::allocated)) break;
+        filter_origin_.reset();
         query_.sort=h.part==Part::allocated ? SortBy::allocated:SortBy::logical;
         request(); break;
     case Part::current: case Part::ranking:
+        if (!query_.others_limit && query_.ranking==(h.part==Part::ranking)) break;
+        filter_origin_.reset();
         query_.others_limit=0;
         query_.ranking=h.part==Part::ranking;
         focus_.reset();
@@ -301,14 +486,18 @@ void Window::click(const Hit& h, bool twice, bool ctrl) {
         SetFocus(edit_);
         break;
     case Part::clear_search:
-        set_search({}); request(); SetFocus(edit_); break;
+        clear_search(); SetFocus(edit_); break;
     case Part::clear_selection:
-        marks_.clear(); selection_changed(); focus_.reset(); redraw_body(); break;
+        marks_.clear(); selection_changed(); focus_.reset(); range_anchor_.reset(); redraw_body(); break;
     case Part::copy: copy(!marks_.empty()); break;
     case Part::locate: if (focus_) show_item(*focus_); break;
-    case Part::mark: toggle(h.row); break;
+    case Part::mark: if (shift) extend_selection(h.row); else toggle(h.row); break;
+    case Part::group_entry:
+        if (view()) navigate(view()->location,h.row.path,h.index);
+        break;
     case Part::list_item: case Part::tile:
-        if (twice) { stable_until_=0; activate(h.row); }
+        if (shift && (h.part==Part::list_item || (view() && view()->query.others_limit))) extend_selection(h.row);
+        else if (twice) { stable_until_=0; activate(h.row); }
         else if (ctrl) toggle(h.row);
         else if (h.row.kind==Kind::others||h.row.kind==Kind::shared) activate(h.row);
         else {
@@ -323,8 +512,12 @@ void Window::click(const Hit& h, bool twice, bool ctrl) {
 bool Window::key(WPARAM code) {
     const bool ctrl=GetKeyState(VK_CONTROL)<0;
     const bool alt=GetKeyState(VK_MENU)<0;
+    const bool shift=GetKeyState(VK_SHIFT)<0;
     if (modal()) {
         if (code==VK_ESCAPE) close_panel();
+        else if (code==VK_HOME) go_to_page(0);
+        else if (code==VK_END) go_to_page(none);
+        else if (code==VK_F3) next_problem();
         else if (code==VK_NEXT || code==VK_RIGHT) turn_page(1);
         else if (code==VK_PRIOR || code==VK_LEFT) turn_page(-1);
         else if (code=='C' && ctrl) copy_manifest();
@@ -333,6 +526,12 @@ bool Window::key(WPARAM code) {
     }
     if (code==VK_ESCAPE && busy()) { task_->progress.cancel=true; redraw_body(); return true; }
     if (code==VK_F1) { help(); return true; }
+    if (code=='L' && ctrl) { begin_address(); return true; }
+    if (code=='H' && ctrl) {
+        if (receipt_ && !busy()) show_receipt();
+        else toast(busy()?L"清理任务仍在进行中":L"本次运行还没有清理记录",Icon::details,true);
+        return true;
+    }
     if (code=='O' && ctrl) { choose(); return true; }
     if (code==VK_F5) {
         if (!frame_.scanning) {
@@ -341,9 +540,10 @@ bool Window::key(WPARAM code) {
         return true;
     }
     if (code==VK_ESCAPE) {
-        if (!filter_.empty()) { set_search({}); request(); }
+        pending_result_=ResultAction::none;
+        if (!filter_.empty()) clear_search();
         else if (focus_||!marks_.empty()) {
-            focus_.reset(); marks_.clear(); selection_changed(); redraw_body();
+            focus_.reset(); range_anchor_.reset(); marks_.clear(); selection_changed(); redraw_body();
         }
         else if (frame_.scanning) refresh();
         return true;
@@ -354,15 +554,8 @@ bool Window::key(WPARAM code) {
         return true;
     }
     if (code=='A' && ctrl) {
-        marks_.select_all(*view());
-        selection_changed();
-        focus_.reset();
-        receipt_bar_ = false;
-        notice_.clear();
-        // The footer always shows the current count, including changes
-        // during the next refresh. A timed duplicate can show a stale total.
-        if (marks_.empty()) toast(L"当前列表没有可选项目");
-        else redraw_body();
+        if (filter_!=query_.filter) apply_search();
+        select_results(ResultAction::all);
         return true;
     }
     if ((code=='F' && ctrl) || (code==VK_OEM_2 && !ctrl && !alt && GetKeyState(VK_SHIFT)>=0)) {
@@ -376,14 +569,15 @@ bool Window::key(WPARAM code) {
     if (code==VK_RETURN && focus_) { const auto item=*focus_; activate(item); return true; }
     if (code==VK_SPACE && focus_) { const auto item=*focus_; toggle(item); return true; }
     if (code==VK_TAB) { SetFocus(edit_); return true; }
-    if (code==VK_PRIOR || code==VK_NEXT) {
+    if (!shift && !focus_ && (code==VK_PRIOR || code==VK_NEXT)) {
         scroll(scroll_+(code==VK_PRIOR?-1:1)*list_box_.h*(view()->query.others_limit?1.f:.9f));
         return true;
     }
     const auto count=view()->row_count();
-    if (count && (code==VK_DOWN||code==VK_UP||code==VK_HOME||code==VK_END)) {
-        auto i=view()->query.others_limit && code!=VK_HOME ?
-            (std::min)(count-1,static_cast<std::size_t>(std::round(scroll_/item_height_))) : std::size_t{0};
+    if (count && (code==VK_DOWN || code==VK_UP || code==VK_HOME || code==VK_END ||
+                  code==VK_PRIOR || code==VK_NEXT)) {
+        auto i=code==VK_HOME?std::size_t{0}:
+            (std::min)(count-1,static_cast<std::size_t>(std::round(scroll_/item_height_)));
         if (code==VK_END) i=count-1;
         else if (code!=VK_HOME && focus_) {
             const auto match=view()->find_row(focus_->path);
@@ -391,12 +585,15 @@ bool Window::key(WPARAM code) {
                 i=match;
                 if(code==VK_UP && i) --i;
                 if(code==VK_DOWN && i+1<count) ++i;
+                const auto step=static_cast<std::size_t>(std::round(list_box_.h/item_height_));
+                if (code==VK_NEXT) i=(std::min)(count-1,i+step);
+                if (code==VK_PRIOR) i=i>step?i-step:0;
             }
         }
-        select(view()->row_at(i));
-        const float top=static_cast<float>(i)*item_height_;
-        if(top<scroll_) scroll(top);
-        else if(top+item_height_>scroll_+list_box_.h) scroll(top+item_height_-list_box_.h);
+        const auto row=view()->row_at(i);
+        if (shift) extend_selection(row);
+        else select(row);
+        reveal_row(i);
         return true;
     }
     return false;

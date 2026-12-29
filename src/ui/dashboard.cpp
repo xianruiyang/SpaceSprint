@@ -63,31 +63,54 @@ void Window::header() {
     auto& c=canvas_;
     c.fill({0,0,width_,bar_height},navy);
     logo(margin+2,17,30);
-    c.text(L"SpaceSprint",{margin+43,0,145,62},22,paper,650);
-    c.line(217,16,217,48,0x37515c);
-    const float end=width_-175;
-    const float pick_w=114, scan_w=115;
-    const float start=239;
-    const float location_w=(std::min)(530.f,end-start-pick_w-scan_w-32-(root_.empty()?0.f:109.f));
-    const Box root_box{start,13,location_w,38};
-    c.fill(root_box,hover_.part==Part::sources ? 0x305461 : 0x223f4d,7);
-    c.border(root_box.inset(.5f),0x3b5965,7);
-    c.icon(Icon::disk,root_box.x+21,32,21,0xcce4e8,1.5f);
-    const auto location=root_.empty()?L"选择磁盘或目录":compact_path(root_,static_cast<std::size_t>((location_w-64)/7.6f));
-    c.text(location,{root_box.x+40,12,location_w-72,39},15,0xe5f0f3,500);
-    c.icon(Icon::down,root_box.right()-19,32,17,0xb5ced5,1.6f);
-    add(root_box,Part::sources,L"选择磁盘或浏览文件夹");
-    const Box pick{root_box.right()+12,13,pick_w,38};
-    c.fill(pick,hover_.part==Part::choose?0x8cface:mint,7);
-    c.icon(Icon::browse,pick.x+22,31.5f,20,navy,1.6f);
-    c.text(choosing_?L"打开中…":L"选择目录",{pick.x+38,12,pick.w-39,39},15,navy,600);
-    if (!choosing_) add(pick,Part::choose,L"选择要扫描的文件夹  ·  Ctrl + O");
-    if (!root_.empty()) {
-        const Box again{pick.right()+10,13,scan_w,38};
+    const bool compact=width_<1100;
+    c.text(L"SpaceSprint",{margin+43,0,145,62},compact?18.f:22.f,paper,650);
+    const float start=compact?195.f:239.f;
+    c.line(start-22,16,start-22,48,0x37515c);
+    const float end=width_-(compact?151.f:175.f);
+    const float pick_w=compact?44.f:114.f, scan_w=compact?42.f:115.f;
+    const float location_w=(std::min)(530.f,end-start-pick_w-12-(root_.empty()?0.f:scan_w+131.f));
+    const bool checking=shell_action_==FolderAction::resolve;
+    address_box_={start,13,end-start-152,38};
+    if (entering_path_) {
+        c.fill(address_box_,paper,7);
+        c.border(address_box_.inset(1),address_error_.empty()?mint:0xffb465,7,2);
+        c.icon(Icon::folder,start+21,32,20,teal);
+        add(address_box_,Part::address,L"粘贴文件夹路径，按 Enter 扫描，Esc 取消");
+        const Box go{end-142,13,99,38};
+        c.fill(go,hover_.part==Part::submit_address?0x8cface:mint,7);
+        c.text(checking?L"检查中…":L"开始扫描",go,14,navy,600,Align::center);
+        add(go,Part::submit_address,L"扫描输入的目录  ·  Enter");
+        const Box cancel{end-38,13,38,38};
+        if (hover_.part==Part::cancel_address) c.fill(cancel,0x305461,7);
+        c.icon(Icon::clear,cancel.cx(),cancel.cy(),18,paper);
+        add(cancel,Part::cancel_address,L"取消输入  ·  Esc");
+    } else {
+        const Box root_box{start,13,location_w,38};
+        c.fill(root_box,hover_.part==Part::address ? 0x305461 : 0x223f4d,7);
+        c.border(root_box.inset(.5f),0x3b5965,7);
+        const Box dropdown{root_box.right()-38,13,38,38};
+        if (hover_.part==Part::sources) c.fill(dropdown.inset(1),0x355563,6);
+        c.icon(Icon::disk,root_box.x+21,32,21,0xcce4e8,1.5f);
+        const auto location=root_.empty()?L"输入路径或选择磁盘":compact_path(root_,static_cast<std::size_t>((location_w-84)/7.6f));
+        c.text(location,{root_box.x+40,12,location_w-84,39},15,0xe5f0f3,500);
+        c.line(dropdown.x,22,dropdown.x,42,0x45616d);
+        c.icon(Icon::down,dropdown.cx(),32,17,0xb5ced5,1.6f);
+        add({start,13,location_w-38,38},Part::address,L"输入或粘贴目录路径  ·  Ctrl + L");
+        add(dropdown,Part::sources,L"选择磁盘或本次打开的目录");
+        const Box pick{root_box.right()+12,13,pick_w,38};
+        c.fill(pick,hover_.part==Part::choose?0x8cface:mint,7);
+        c.icon(Icon::browse,pick.x+22,31.5f,20,navy,1.6f);
+        if (!compact) c.text(checking?L"检查中…":shell_action_==FolderAction::choose?L"打开中…":L"选择目录",
+            {pick.x+38,12,pick.w-39,39},15,navy,600);
+        add(pick,Part::choose,L"选择要扫描的文件夹  ·  Ctrl + O");
+    }
+    if (!entering_path_ && !root_.empty()) {
+        const Box again{start+location_w+pick_w+22,13,scan_w,38};
         if (hover_.part==Part::scan) c.fill(again,0x2d4c59,7);
         c.border(again.inset(.5f),0x51707d,7);
         c.icon(frame_.scanning?Icon::stop:Icon::refresh,again.x+21,32,19,0xdef1f3);
-        c.text(frame_.scanning?L"停止扫描":L"重新扫描",{again.x+38,12,again.w-39,39},15,paper,500);
+        if (!compact) c.text(frame_.scanning?L"停止扫描":L"重新扫描",{again.x+38,12,again.w-39,39},15,paper,500);
         add(again,Part::scan,frame_.scanning ? L"取消后续读取，保留已扫描结果" : L"重新扫描根目录  ·  F5");
         const Box live{again.right()+13,14,108,36};
         const bool active=watching_ && !watch_error_ && !starting_watch_;
@@ -110,7 +133,12 @@ void Window::header() {
     system(Part::minimize,Icon::minimize,138);
     system(Part::maximize,IsZoomed(hwnd_)?Icon::restore:Icon::maximize,92);
     system(Part::close,Icon::close,46);
+    progress_line();
+}
+
+void Window::progress_line() {
     if (frame_.scanning) {
+        auto& c=canvas_;
         const auto travel = static_cast<float>((GetTickCount64()-started_)%1800)/1800;
         c.clip({0,60,width_,4});
         c.fill({0,61,width_,3},0x2d515b);
@@ -122,6 +150,11 @@ void Window::header() {
 void Window::toolbar() {
     auto& c=canvas_;
     constexpr float top=76, h=35;
+    if (entering_path_ && !address_error_.empty()) {
+        c.icon(Icon::warning,address_box_.x+20,top+17,18,0x9f591b);
+        c.text(address_error_,{address_box_.x+39,top,address_box_.w-39,h},14,0x9f591b,500);
+        return;
+    }
     const auto* v=view();
     small_button({margin-3,top,32,h},Part::back,Icon::previous,L"后退  ·  Alt + ←",v && position_>0);
     small_button({margin+31,top,32,h},Part::next,Icon::next,L"前进  ·  Alt + →",v && position_+1<history_.size());
@@ -311,7 +344,9 @@ void Window::list_panel(Box b, MemberSlice& members) {
     c.icon(Icon::arrow_down,b.right()-27,b.y+124.5f,14,muted,1.55f);
     list_box_={b.x+6,b.y+140,b.w-12,b.h-149};
     const float capacity=(std::max)(1.f,std::floor(list_box_.h/55.f));
-    item_height_=list_box_.h/capacity;
+    const auto new_height=list_box_.h/capacity;
+    if (new_height!=item_height_ && item_height_>0) scroll_=scroll_/item_height_*new_height;
+    item_height_=new_height;
     const auto count=v.row_count();
     const auto total=static_cast<float>(count)*item_height_;
     max_scroll_=(std::max)(0.f,total-list_box_.h);
@@ -436,9 +471,9 @@ void Window::footer() {
         control(Part::locate,Icon::locate,L"资源管理器",105);
         control(Part::copy,Icon::copy,L"复制路径",91);
     } else {
-        if (receipt_) control(Part::receipt,Icon::list,L"清理记录",95);
         control(Part::help,Icon::details,L"使用帮助",92);
     }
+    if (receipt_) control(Part::receipt,Icon::list,L"清理记录",95);
     std::wstring label;
     Color color=muted;
     Icon symbol=Icon::details;
@@ -446,7 +481,7 @@ void Window::footer() {
         label=clipboard_.manifest()?L"正在复制清单…":L"正在复制所选路径…";
         color=teal; symbol=Icon::copy;
     } else if (!modal() && !notice_.empty()) {
-        label=notice_; color=teal; symbol=Icon::check;
+        label=notice_; symbol=notice_icon_; color=symbol==Icon::warning?0x9f591b:teal;
     } else if (!modal() && !hover_.hint.empty()) {
         label=hover_.hint;
     } else if (view()) {
@@ -460,8 +495,9 @@ void Window::footer() {
                    compact_path(active->path,static_cast<std::size_t>(cap)))+L"    ·    "+size;
             color=ink;
         } else {
-            label=view()->query.others_limit ? L"滚动查看全部    ·    Home / End 跳到首尾    ·    双击目录进入，双击文件定位" :
-                L"双击目录下钻，双击文件定位    ·    Ctrl + 单击多选    ·    Delete 预览清理";
+            label=right<310 ? L"F1 查看快捷键" :
+                view()->query.others_limit ? L"滚动查看全部    ·    Home / End 跳到首尾    ·    双击目录进入，双击文件定位" :
+                L"双击目录下钻    ·    Shift 连选    ·    Ctrl 多选    ·    Delete 预览清理";
             symbol=Icon::crosshair;
         }
     } else label=L"拖入文件夹开始扫描    ·    执行清理前会显示确认清单";
@@ -482,7 +518,7 @@ void Window::start_page() {
     const auto title=failed?L"无法扫描此目录":frame_.scanning?L"正在读取目录…":L"查看哪些文件占用了空间";
     c.text(title,{left,top+94,610,40},24,ink,650,Align::center);
     auto note=failed?frame_.error:frame_.scanning?compact_path(root_,70):
-        L"选择一个磁盘或文件夹，也可以把文件夹直接拖进窗口";
+        L"拖入文件夹，或按 Ctrl + L 粘贴目录路径";
     c.text(note,{left+20,top+132,570,29},15,muted,400,Align::center);
     if (!frame_.scanning) {
         const Box pick{left+157,top+182,145,43};
@@ -508,11 +544,31 @@ void Window::paint(HDC dc, const RECT* dirty) {
     // Copy notifications, progress and paging change only an opaque area.
     // If any other damage has coalesced with that request, paint normally.
     if (dirty && !hits_.empty()) {
+        const auto list_area=list_rect();
+        if (view() && !modal() && !view()->query.others_limit && EqualRect(dirty,&list_area)) {
+            // A wheel/drag step changes only list rows and their hit targets.
+            // The map, breadcrumb trail and footer retain their last frame.
+            const auto b=list_panel_box_;
+            std::erase_if(hits_,[&](const Hit& h){ return b.contains(h.bounds.cx(),h.bounds.cy()); });
+            MemberSlice unused;
+            canvas_.begin(dc,list_area,scale_);
+            list_panel(b,unused);
+            canvas_.end();
+            return;
+        }
+        const auto progress_area=progress_rect();
+        if (frame_.scanning && !modal() && EqualRect(dirty,&progress_area)) {
+            std::erase_if(hits_,[](const Hit& h){ return h.bounds.y>=64 && h.bounds.y<118; });
+            canvas_.begin(dc,progress_area,scale_);
+            canvas_.fill({0,60,width_,4},navy);
+            progress_line();
+            if (view() || !address_error_.empty()) toolbar();
+            canvas_.end();
+            return;
+        }
         const auto area = status_rect();
         if (EqualRect(dirty,&area)) {
-            // BeginPaint clips the destination DC. Keep the existing render
-            // target dimensions and origin for identical glyph rasterization.
-            canvas_.begin(dc,client,scale_);
+            canvas_.begin(dc,area,scale_);
             if (modal()) cleanup_panel(true);
             else {
                 std::erase_if(hits_,[&](const Hit& hit){ return hit.bounds.y >= height_-53; });
@@ -527,13 +583,24 @@ void Window::paint(HDC dc, const RECT* dirty) {
     header();
     if (view()) {
         toolbar();
-        const float right_w=std::clamp(width_*.338f,348.f,530.f);
+        const auto default_width=std::clamp(width_*.338f,348.f,530.f);
+        const float right_w=preferred_list_width_>0?std::clamp(preferred_list_width_,348.f,
+            (std::max)(348.f,width_-2*margin-gap-450.f)):default_width;
         const float body_height=height_-126-71;
         const Box map{margin,124,width_-2*margin-gap-right_w,body_height};
+        list_panel_box_={map.right()+gap,map.y,right_w,body_height};
+        const Box divider{map.right()+1,map.y,gap-2,body_height};
+        const bool hot=resizing_list_ || hover_.part==Part::divider;
+        if (hot) canvas_.fill({divider.cx()-1,divider.y+12,2,divider.h-24},0xb5d8d2,1);
+        canvas_.fill({divider.cx()-2,divider.cy()-22,4,44},hot?teal:0xbccfd5,2);
+        add(divider,Part::divider,L"拖动调整列表宽度，双击恢复默认宽度");
         MemberSlice members;
-        list_panel({map.right()+gap,map.y,right_w,body_height},members);
+        list_panel(list_panel_box_,members);
         map_panel(map,members);
-    } else start_page();
+    } else {
+        if (!address_error_.empty()) toolbar();
+        start_page();
+    }
     footer();
     if (modal()) cleanup_panel();
     canvas_.end();
