@@ -169,12 +169,25 @@ void draw_title(Canvas& c, const Row& r, Box bounds, Color fg, Color secondary,
 }
 } // namespace
 
-void draw_treemap(Canvas& c, const View& view, Box box, std::vector<Hit>& hits,
-                  const Hit& hover, const std::wstring& focus, const Selection& marks) {
+void draw_treemap(Canvas& c, const View& view, const MemberSlice& members, Box box,
+                  std::vector<Hit>& hits, const Hit& hover, const std::wstring& focus,
+                  const Selection& marks) {
+    const auto& tiles = view.query.others_limit ? members.tiles : view.tiles;
     const auto value = [&](const Row& r) { return quantity(r.size, view.query.sort); };
     const auto weight = [&](const Tile& tile) { return value(tile.item); };
+    // A tiny member next to a very large file can round to zero pixels.
+    // In this detail view each row needs a usable hit target. Switch the
+    // whole slice to labelled bars if any area would be unreadable.
+    bool bars = false;
+    if (view.query.others_limit) {
+        std::size_t readable = 0;
+        partition(tiles, box, weight, [&](const Tile&, Box area, std::size_t) {
+            if (area.w >= 112 && area.h >= 70) ++readable;
+        });
+        bars = readable != tiles.size();
+    }
     c.clip(box);
-    partition(view.tiles, box, weight,
+    partition(tiles, box, [&](const Tile& t) { return bars ? 1 : weight(t); },
         [&](const Tile& tile, Box space, std::size_t i) {
             const auto& r = tile.item;
             const Box b = space.inset(2.f);
@@ -184,15 +197,22 @@ void draw_treemap(Canvas& c, const View& view, Box box, std::vector<Hit>& hits,
             const bool related = (!focus.empty() && within(focus, r.path)) ||
                 (hover.part == Part::list_item && within(hover.row.path, r.path));
             const bool hot = hover.part == Part::tile && hover.index == i;
-            const Color base = aggregate(r) ? 0x647989 : group_color(i);
+            const Color base = aggregate(r) ? 0x647989 : group_color(members.first+i);
             const bool inset = !tile.children.empty() && b.w >= 112 && b.h >= 117 &&
                 b.w*b.h >= 25600;
             const auto strength = hot || selected ? .1f : 0.f;
             const Color title = mix(base, navy, .09f);
             const float radius = (std::min)({7.f, b.w*.15f, b.h*.15f});
-            c.fill(b, mix(title, paper, strength), radius);
+            c.fill(b, bars ? mix(base, paper, hot || selected ? .79f : .91f) :
+                mix(title, paper, strength), radius);
             hits.push_back({b, Part::tile, r, i, {}});
-            if (inset) {
+            if (bars) {
+                draw_title(c,r,b,ink,muted,value(r),b.w > 185 ? 16.f : 13.f,false,marked);
+                const auto ratio = static_cast<double>(value(r))/static_cast<double>(weight(tiles.front()));
+                const auto width = b.w-24;
+                c.fill({b.x+12,b.bottom()-16,width,5},paper,2);
+                c.fill({b.x+12,b.bottom()-16,(std::max)(2.f,width*static_cast<float>(ratio)),5},base,2);
+            } else if (inset) {
                 const bool wide = b.w > 258;
                 const float header = wide ? 39.f : 56.f;
                 const float offset = marked ? 22.f : 0.f;
@@ -211,7 +231,7 @@ void draw_treemap(Canvas& c, const View& view, Box box, std::vector<Hit>& hits,
                     const auto& child = branch.item;
                     const Box inner = rect.inset(1.3f);
                     if (inner.w < 1 || inner.h < 1) return;
-                    const auto id = view.tiles.size() + hits.size();
+                    const auto id = tiles.size() + hits.size();
                     const bool child_hot = hover.part == Part::tile && hover.index == id;
                     const bool child_selected = !child.path.empty() && focus == child.path;
                     const bool child_checked = marks.contains(child);

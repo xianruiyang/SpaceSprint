@@ -42,7 +42,13 @@ Color group_color(std::size_t n);
 Color path_color(const View& view, const Row& entry);
 bool within(std::wstring_view child, std::wstring_view directory);
 
-void draw_treemap(Canvas& canvas, const View& view, Box box, std::vector<Hit>& hits,
-                  const Hit& hover, const std::wstring& focus, const Selection& marks);
+struct MemberSlice {
+    std::size_t first = 0;
+    std::vector<Tile> tiles;
+};
+
+void draw_treemap(Canvas& canvas, const View& view, const MemberSlice& members, Box box,
+                  std::vector<Hit>& hits, const Hit& hover, const std::wstring& focus,
+                  const Selection& marks);
 
 } // namespace spacesprint::ui

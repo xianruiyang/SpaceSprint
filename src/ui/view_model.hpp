@@ -40,15 +40,12 @@ struct Tile {
 
 struct Query {
     std::wstring location; // Empty selects the scan root.
-    std::wstring filter;   // Only the list is filtered. The map stays in context.
+    std::wstring filter;   // The overview stays in context. Group details follow the list.
     SortBy sort = SortBy::allocated;
     bool ranking = true;
     std::size_t others_limit = 0; // Preserve the original map level's cutoff.
-    std::size_t others_page = 0;
     bool operator==(const Query&) const = default;
 };
-
-inline constexpr std::size_t others_page_size = 512;
 
 struct DirectRows;
 
@@ -65,7 +62,7 @@ struct View {
     Row row_at(std::size_t index) const;
     std::size_t find_row(std::wstring_view path) const; // row_count() if absent
     std::size_t matches = 0;
-    std::size_t others_page = 0; // Actual page after a live update can shrink the list.
+    std::uint64_t member_bytes = 0; // All matching members in the selected size mode.
     Index directory = 0; // Only valid for the source snapshot.
     double elapsed_ms = 0;
     std::vector<Issue> issues;

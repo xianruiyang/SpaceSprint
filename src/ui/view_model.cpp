@@ -22,6 +22,7 @@ constexpr std::size_t ranking_limit = 100;
 constexpr std::size_t tile_limit = 20;
 constexpr std::size_t child_limit = 14;
 constexpr std::size_t detail_limit = 8;
+constexpr std::size_t inline_row_limit = 512;
 
 struct Obsolescence {
     const std::function<bool()>& check;
@@ -210,6 +211,19 @@ struct Candidate {
     Kind kind;
     Index index;
     std::uint64_t score;
+};
+
+struct Listing {
+    std::vector<Candidate> order;
+    std::size_t units = 0, folders = 0;
+    std::uint64_t bytes = 0;
+
+    void add(Candidate item, std::size_t length) {
+        order.push_back(item);
+        units += length;
+        folders += item.kind == Kind::folder;
+        bytes += item.score;
+    }
 };
 
 struct MapRow {
@@ -482,9 +496,6 @@ struct Projector::State {
     Index tile_directory = none;
     SortBy tile_sort = SortBy::allocated;
     std::vector<Tile> static_tiles;
-    std::size_t tile_others_limit = 0;
-    std::vector<Candidate> members;
-    std::wstring members_filter;
 
     bool ingest(const Snapshot& data, bool final, const Obsolescence& stop) {
         if (links->matches(data)) return true;
@@ -704,8 +715,8 @@ struct Projector::State {
 
     bool direct_rows(const Snapshot& data, View& view, const Obsolescence& stop) const {
         const auto directory = view.directory;
-        std::size_t visited = 0, units = 0, folders = 0;
-        std::vector<Candidate> order;
+        std::size_t visited = 0;
+        Listing listing;
         if (view.query.filter.empty()) {
             auto count = view.scope.paths + view.scope.folders;
             for (auto child = links->first_child[directory]; child != none; child = links->next_child[child]) {
@@ -713,16 +724,14 @@ struct Projector::State {
                 const auto& usage = data.directories[child].usage;
                 count -= usage.paths + usage.folders;
             }
-            order.reserve(static_cast<std::size_t>(count));
+            listing.order.reserve(static_cast<std::size_t>(count));
         }
         for (auto child = links->first_child[directory]; child != none; child = links->next_child[child]) {
             if (stop.periodically(visited++)) return false;
             const auto& dir = data.directories[child];
             const auto score = selected(dir.usage.unique, view.query.sort);
             if (filter.name_matches(dir.name) && filter.size_matches(score)) {
-                order.push_back({Kind::folder, child, known(score)});
-                units += dir.name.size();
-                ++folders;
+                listing.add({Kind::folder, child, known(score)}, dir.name.size());
             }
         }
         for (auto i = links->first_entry[directory]; i != none; i = links->next_entry[i]) {
@@ -731,12 +740,17 @@ struct Projector::State {
             const auto& file = data.files[entry.file];
             const auto score = view.query.sort == SortBy::logical ? file.logical : file.allocated;
             if (filter.size_matches(score) && filter.name_matches(data.entry_name(i))) {
-                order.push_back({Kind::file, i, known(score)});
-                units += entry.length;
+                listing.add({Kind::file, i, known(score)}, entry.length);
             }
         }
+        return publish_rows(data, view, listing, stop);
+    }
+
+    bool publish_rows(const Snapshot& data, View& view, Listing& listing, const Obsolescence& stop) const {
+        auto& order = listing.order;
+        std::size_t visited = 0;
         view.matches = order.size();
-        if (order.size() <= others_page_size) {
+        if (order.size() <= inline_row_limit) {
             if (!sort_listing(data, order, stop)) return false;
             view.rows.reserve(order.size());
             for (const auto item : order) view.rows.push_back(materialize(data, item, view.location));
@@ -758,7 +772,7 @@ struct Projector::State {
                 !prior->lookup.empty() && prior->items.size() + order.size() < none) {
                 // Identify full name-set matches separately from metadata
                 // matches. Reusing text never transfers identity or selection.
-                reuse_names = prior->items.size() == order.size() && prior->names->size() == units;
+                reuse_names = prior->items.size() == order.size() && prior->names->size() == listing.units;
                 const bool same_sort = prior->sort == compact->sort;
                 std::vector<bool> kept(prior->items.size()), unchanged(order.size());
                 std::size_t changed = 0;
@@ -802,7 +816,7 @@ struct Projector::State {
             if (!sort_listing(data, order, stop)) return false;
             compact->items.reserve(order.size());
             compact->aliases.reserve(order.size());
-            compact->folders.reserve(folders);
+            compact->folders.reserve(listing.folders);
             if (reuse_names) {
                 // Verify every key exactly once during the dense rebuild.
                 // Equal counts plus distinct occupied slots prove that the
@@ -825,7 +839,7 @@ struct Projector::State {
                 }
             }
             if (!reuse_names) {
-                text->reserve(units);
+                text->reserve(listing.units);
                 for (const auto item : order) {
                     if (stop.periodically(visited++)) return false;
                     add(item);
@@ -837,21 +851,9 @@ struct Projector::State {
         return !stop.now();
     }
 
-    bool member_rows(const Snapshot& data, View& view, const Obsolescence& stop) {
-        view.matches = members.size();
-        if (members.empty()) return true;
-        view.others_page = (std::min)(view.query.others_page, (members.size()-1)/others_page_size);
-        const auto offset = view.others_page * others_page_size;
-        const auto count = (std::min)(others_page_size, members.size()-offset);
-        view.rows.reserve(count);
-        for (auto i = offset; i < offset + count; ++i)
-            view.rows.push_back(materialize(data, members[i], view.location));
-        return !stop.now();
-    }
-
     std::vector<MapRow> tile_rows(const Snapshot& data, Index directory,
         std::wstring_view path, SortBy sort, std::size_t limit,
-        const Obsolescence& stop, std::vector<Candidate>* listing = nullptr) const {
+        const Obsolescence& stop, Listing* listing = nullptr) const {
         std::vector<Candidate> items;
         items.reserve(limit);
         Row others;
@@ -862,10 +864,16 @@ struct Projector::State {
             if (!candidate.score) return;
             const auto remainder = retain(items, candidate, limit, order);
             if (!remainder) return;
-            ++others.members;
-            if (listing && filter.size_matches(remainder->score)) {
-                if (filter.name_matches(order.name(*remainder))) listing->push_back(*remainder);
+            if (listing) {
+                // Filter after displacement so a search never changes which
+                // items belong to the group, including ties at the cutoff.
+                if (filter.size_matches(remainder->score)) {
+                    const auto name = order.name(*remainder);
+                    if (filter.name_matches(name)) listing->add(*remainder, name.size());
+                }
+                return;
             }
+            ++others.members;
             const auto* usage = remainder->kind == Kind::folder
                 ? &data.directories[remainder->index].usage : nullptr;
             const auto size = usage ? usage->unique
@@ -890,6 +898,7 @@ struct Projector::State {
             add({Kind::file, index, selected(size, sort)});
         }
 
+        if (listing) return {};
         std::sort(items.begin(), items.end(), order);
         std::vector<MapRow> rows;
         rows.reserve(items.size() + 2);
@@ -965,7 +974,7 @@ View Projector::project(const Snapshot& data, const Query& requested, bool final
     view.location = data.directory_path(view.directory);
     if (query.others_limit && !query.location.empty() && !equal_ordinal(query.location,view.location)) {
         // A missing directory resolves to its nearest ancestor, which owns a different group.
-        query.others_limit = query.others_page = 0;
+        query.others_limit = 0;
         query.ranking = true;
     }
     view.total = data.usage();
@@ -980,7 +989,17 @@ View Projector::project(const Snapshot& data, const Query& requested, bool final
         view.trail.push_back(folder_row(data, *it, path));
     }
 
-    if (!query.others_limit && query.ranking) {
+    if (query.others_limit) {
+        // Use the original layer's cutoff even for a nested tile. The window
+        // draws the visible slice from this same continuous list.
+        Listing listing;
+        state_->tile_rows(data, view.directory, view.location, query.sort,
+                          query.others_limit, stop, &listing);
+        view.member_bytes = listing.bytes;
+        if (stop.now() || !state_->publish_rows(data, view, listing, stop)) return {};
+        return view;
+    }
+    if (query.ranking) {
         if (final) {
             if (!state_->rank_static(data, view.directory, query.sort, stop)) return {};
         } else {
@@ -995,24 +1014,16 @@ View Projector::project(const Snapshot& data, const Query& requested, bool final
             view.rows.push_back(file_row(data, candidate.index,
                 parent == view.directory ? view.location : data.directory_path(parent)));
         }
-    } else if (!query.others_limit && !state_->direct_rows(data, view, stop)) return {};
+    } else if (!state_->direct_rows(data, view, stop)) return {};
 
     if (stop.now()) return {};
-    if (final && state_->tile_directory == view.directory && state_->tile_sort == query.sort &&
-        state_->tile_others_limit == query.others_limit &&
-        (!query.others_limit || state_->members_filter == query.filter)) {
+    if (final && state_->tile_directory == view.directory && state_->tile_sort == query.sort) {
         view.tiles = state_->static_tiles;
-        if (query.others_limit && !state_->member_rows(data, view, stop)) return {};
         if (stop.now()) return {};
         return view;
     }
-    // Collect exactly the candidates displaced from this layer's heap. A nested
-    // tile must keep its original cutoff when its parent becomes the map root.
-    std::vector<Candidate> listing;
-    auto tiles = state_->tile_rows(data, view.directory, view.location, query.sort,
-        query.others_limit ? query.others_limit : tile_limit, stop, query.others_limit ? &listing : nullptr);
+    auto tiles = state_->tile_rows(data, view.directory, view.location, query.sort, tile_limit, stop);
     if (stop.now()) return {};
-    if (query.others_limit && !sort_listing(data, listing, stop)) return {};
     const auto scope_size = selected(view.scope.unique, query.sort);
     view.tiles.reserve(tiles.size());
     for (auto& row : tiles) {
@@ -1037,13 +1048,8 @@ View Projector::project(const Snapshot& data, const Query& requested, bool final
         view.tiles.push_back(std::move(tile));
     }
     if (stop.now()) return {};
-    state_->tile_directory = none;
-    state_->members = std::move(listing);
-    if (query.others_limit && !state_->member_rows(data, view, stop)) return {};
     if (final) {
         state_->static_tiles = view.tiles;
-        state_->tile_others_limit = query.others_limit;
-        state_->members_filter = query.filter;
         state_->tile_directory = view.directory;
         state_->tile_sort = query.sort;
     }

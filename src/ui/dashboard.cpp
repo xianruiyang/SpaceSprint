@@ -191,14 +191,15 @@ void Window::toolbar() {
                                   L"仅重新扫描当前目录  ·  Shift + F5",true);
 }
 
-void Window::map_panel(Box b) {
+void Window::map_panel(Box b, const MemberSlice& members) {
     auto& c=canvas_;
     const auto& v=*view();
     c.fill(b,paper,12);
     c.border(b.inset(.5f),stroke,12);
     const float x=b.x+20;
     const auto y=b.y+18;
-    const auto value=size_text(quantity(v.scope.unique,v.query.sort));
+    const bool others=v.query.others_limit!=0;
+    const auto value=size_text(others ? v.member_bytes : quantity(v.scope.unique,v.query.sort));
     const auto width=c.width(value,28,650);
     const float right=b.right()-18;
     const float seg_w=b.w>670 ? 91.f:76.f;
@@ -216,8 +217,9 @@ void Window::map_panel(Box b) {
     c.text(value,{x,y-4,width+4,42},28,ink,650);
     const auto detail_x=x+width+15;
     const auto detail_w=seg.x-detail_x-8;
-    auto files=count_text(v.scope.paths)+L" 个文件";
-    auto folders=count_text(v.scope.folders)+L" 个目录";
+    auto files=others ? std::wstring(L"其他项目") : count_text(v.scope.paths)+L" 个文件";
+    auto folders=others ? count_text(v.matches)+(v.query.filter.empty()?L" 项":L" 项匹配") :
+                          count_text(v.scope.folders)+L" 个目录";
     if (c.width(files+L"  ·  "+folders,14)<detail_w) {
         c.text(files+L"  ·  "+folders,{detail_x,y+1,detail_w,37},14,muted);
     } else {
@@ -225,16 +227,39 @@ void Window::map_panel(Box b) {
         c.text(folders,{detail_x,y+17,detail_w,20},12,muted);
     }
     Box drawing{b.x+14,b.y+66,b.w-28,b.h-81};
-    if (!v.tiles.empty()) {
-        draw_treemap(c,v,drawing,hits_,hover_,focus_?focus_->path:std::wstring{},marks_);
+    if (others) {
+        const auto first=members.first, last=first+members.tiles.size();
+        const auto top=drawing.y;
+        const auto button=[&](float x,Part action,Icon icon,const wchar_t* label,bool enabled) {
+            const Box area{x,top,83,30};
+            const auto color=enabled?teal:0x97aab1;
+            c.fill(area,!enabled?0xf3f6f7:hover_.part==action?0xd4eee7:0xe8f6f2,6);
+            c.icon(icon,area.x+16,area.cy(),16,color,1.6f);
+            c.text(label,{area.x+28,top,53,30},13,color,600);
+            if (enabled) add(area,action,action==Part::back?L"返回之前的视图  ·  Alt + ←":
+                action==Part::previous_members?L"上一屏  ·  Page Up":L"下一屏  ·  Page Down");
+        };
+        button(drawing.x+2,Part::back,Icon::previous,L"返回",position_>0);
+        button(drawing.right()-176,Part::previous_members,Icon::up,L"上一屏",first!=0);
+        button(drawing.right()-85,Part::next_members,Icon::down,L"下一屏",last<v.matches);
+        if (!members.tiles.empty()) {
+            const auto range=count_text(first+1)+L" – "+count_text(last)+L" / "+count_text(v.matches);
+            c.text(range,{drawing.x+96,top,drawing.w-282,30},14,ink,600);
+        }
+        drawing.y+=40;
+        drawing.h-=40;
+    }
+    if (others ? !members.tiles.empty() : !v.tiles.empty()) {
+        draw_treemap(c,v,members,drawing,hits_,hover_,focus_?focus_->path:std::wstring{},marks_);
     } else {
         c.fill(drawing.inset(2),0xf5f8f9,8);
         c.icon(Icon::folder,drawing.cx(),drawing.cy()-37,44,0x89aaa9,2);
         const bool empty=!v.scope.paths && !v.scope.folders;
-        auto msg=frame_.scanning?L"正在统计目录大小…":v.scope.errors?L"此目录未能完整读取":
+        auto msg=others && !v.query.filter.empty()?L"没有匹配的项目":
+            frame_.scanning?L"正在统计目录大小…":others?L"此图块已无其他项目":v.scope.errors?L"此目录未能完整读取":
             empty ? L"此目录为空" : L"当前口径下没有独占空间";
         c.text(msg,{drawing.x,drawing.cy()-5,drawing.w,30},17,ink,600,Align::center);
-        if (!frame_.scanning) {
+        if (!frame_.scanning && !others) {
             const Box current{drawing.cx()-86,drawing.cy()+38,172,36};
             c.fill(current,0xe1f3ee,6);
             c.text(L"查看目录明细",current,14,teal,600,Align::center);
@@ -243,7 +268,7 @@ void Window::map_panel(Box b) {
     }
 }
 
-void Window::list_panel(Box b) {
+void Window::list_panel(Box b, MemberSlice& members) {
     auto& c=canvas_;
     const auto& v=*view();
     const bool ranking=v.query.ranking;
@@ -279,13 +304,7 @@ void Window::list_panel(Box b) {
     }
     if (others) {
         c.text(L"其他项目",{b.x+20,b.y+109,76,31},14,teal,650);
-        if (v.matches>others_page_size) {
-            const auto pages=(v.matches-1)/others_page_size+1;
-            small_button({b.x+89,b.y+111,26,26},Part::previous_members,Icon::previous,L"上一页",v.others_page>0);
-            c.text(std::to_wstring(v.others_page+1)+L" / "+std::to_wstring(pages),
-                   {b.x+115,b.y+109,b.w-281,31},12,muted,500,Align::center);
-            small_button({b.right()-166,b.y+111,26,26},Part::next_members,Icon::next,L"下一页",v.others_page+1<pages);
-        } else c.text(L"仅此图块",{b.x+93,b.y+109,b.w-228,31},12,muted);
+        c.text(L"滚动查看全部",{b.x+94,b.y+109,b.w-228,31},12,muted);
     } else c.text(ranking?L"文件名 / 所在目录":L"名称 / 内容",{b.x+20,b.y+109,b.w-154,31},12,muted);
     c.text(v.query.sort==SortBy::allocated?L"分配大小":L"逻辑大小",
         {b.right()-130,b.y+109,91,31},12,muted,500,Align::right);
@@ -311,12 +330,20 @@ void Window::list_panel(Box b) {
         return;
     }
     c.clip(list_box_);
-    const auto first=static_cast<std::size_t>(scroll_/item_height_);
+    // Snap only the displayed group slice. Keep the raw scroll distance so
+    // high-resolution wheel events and scrollbar drags continue to accumulate.
+    const auto first=static_cast<std::size_t>(others?std::round(scroll_/item_height_):scroll_/item_height_);
+    const auto end=others?(std::min)(count,first+static_cast<std::size_t>(capacity)):count;
+    if (others) {
+        members.first=first;
+        members.tiles.reserve(end-first);
+    }
     const auto highest=quantity(v.row_at(0).size,v.query.sort);
-    for (auto i=first;i<count;++i) {
-        const float y=list_box_.y+static_cast<float>(i)*item_height_-scroll_;
+    for (auto i=first;i<end;++i) {
+        const float y=list_box_.y+(others?static_cast<float>(i-first)*item_height_:
+            static_cast<float>(i)*item_height_-scroll_);
         if (y>=list_box_.bottom()-.1f) break;
-        const auto r=v.row_at(i);
+        auto r=v.row_at(i);
         const Box row{list_box_.x+1,y,list_box_.w-6,item_height_};
         const auto top=(std::max)(y,list_box_.y), bottom=(std::min)(row.bottom(),list_box_.bottom());
         const bool hot=(hover_.part==Part::list_item||hover_.part==Part::mark)&&hover_.row.path==r.path;
@@ -324,7 +351,7 @@ void Window::list_panel(Box b) {
         const bool marked=marks_.contains(r);
         const bool parent_hot=hover_.part==Part::tile && hover_.row.kind==Kind::folder && within(r.path,hover_.row.path);
         const bool file_hot=hover_.part==Part::tile && hover_.row.path==r.path;
-        const auto base=path_color(v,r);
+        const auto base=others?group_color(i):path_color(v,r);
         if (focused || marked || hot || file_hot || parent_hot) {
             c.fill(row.inset(1),focused || marked ? 0xe1f4ed : mix(base,paper,hot?.905f:.947f),6);
             if(focused) c.fill({row.x+2,y+8,3,row.h-16},teal,1.5f);
@@ -355,6 +382,7 @@ void Window::list_panel(Box b) {
             const auto len=(std::max)(3.f,static_cast<float>(static_cast<double>(amount)/static_cast<double>(highest))*bar_width);
             c.fill({right-bar_width,row.cy()+10,len,4},base,2);
         }
+        if (others) members.tiles.push_back({std::move(r),{}});
     }
     c.unclip();
     if (max_scroll_>.5f) {
@@ -432,7 +460,7 @@ void Window::footer() {
                    compact_path(active->path,static_cast<std::size_t>(cap)))+L"    ·    "+size;
             color=ink;
         } else {
-            label=view()->query.others_limit ? L"其他项目    ·    双击目录进入，双击文件在资源管理器中定位    ·    Alt + ← 返回" :
+            label=view()->query.others_limit ? L"滚动查看全部    ·    Home / End 跳到首尾    ·    双击目录进入，双击文件定位" :
                 L"双击目录下钻，双击文件定位    ·    Ctrl + 单击多选    ·    Delete 预览清理";
             symbol=Icon::crosshair;
         }
@@ -502,8 +530,9 @@ void Window::paint(HDC dc, const RECT* dirty) {
         const float right_w=std::clamp(width_*.338f,348.f,530.f);
         const float body_height=height_-126-71;
         const Box map{margin,124,width_-2*margin-gap-right_w,body_height};
-        map_panel(map);
-        list_panel({map.right()+gap,map.y,right_w,body_height});
+        MemberSlice members;
+        list_panel({map.right()+gap,map.y,right_w,body_height},members);
+        map_panel(map,members);
     } else start_page();
     footer();
     if (modal()) cleanup_panel();

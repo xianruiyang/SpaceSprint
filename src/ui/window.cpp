@@ -186,7 +186,7 @@ void Window::open(std::wstring path, bool reload) {
         position_ = 0;
         history_.clear();
         query_.location.clear();
-        query_.others_limit = query_.others_page = 0;
+        query_.others_limit = 0;
         marks_.clear();
         set_search({});
         query_.ranking = true;
@@ -275,7 +275,7 @@ void Window::accept() {
         if (history_.empty()) history_.push_back({v->query});
         if (!frame_.scanning || query_.location.empty()) {
             if (query_.others_limit && !v->query.others_limit && query_.location != v->location) {
-                query_.others_limit = query_.others_page = 0;
+                query_.others_limit = 0;
                 query_.ranking = v->query.ranking;
                 toast(L"原目录已不存在，已返回上级目录");
             }
@@ -289,12 +289,9 @@ void Window::accept() {
         } else if (sync_finished && old && frame_.error.empty()) {
             describe_change(old->scope,v->scope);
         }
-        if (v->query == query_) {
-            if (restore_scroll_) {
-                scroll_ = *restore_scroll_;
-                restore_scroll_.reset();
-            }
-            if (!frame_.scanning && query_.others_limit) query_.others_page = v->others_page;
+        if (v->query == query_ && restore_scroll_) {
+            scroll_ = *restore_scroll_;
+            restore_scroll_.reset();
         }
         if (!reveal_.empty() && !v->query.ranking && !v->query.others_limit) {
             const auto i = v->find_row(reveal_);
@@ -330,8 +327,7 @@ void Window::accept() {
     if (body_only) redraw_body(); else redraw();
 }
 
-void Window::request(bool keep_page) {
-    if (!keep_page) query_.others_page = 0;
+void Window::request() {
     restore_scroll_.reset();
     scroll_ = 0;
     hover_ = {};
@@ -350,7 +346,6 @@ void Window::navigate(std::wstring path, std::wstring reveal, std::size_t others
     }
     query_.location = std::move(path);
     query_.others_limit = others_limit;
-    query_.others_page = 0;
     if (others_limit || shared) query_.ranking = shared;
     set_search({});
     focus_.reset();
@@ -377,7 +372,7 @@ void Window::move_history(int delta) {
     set_search(query_.filter);
     reveal_.clear();
     focus_.reset();
-    request(true);
+    request();
     restore_scroll_ = history_[position_].scroll;
 }
 

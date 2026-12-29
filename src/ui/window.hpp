@@ -116,7 +116,7 @@ private:
     void refresh();
     void rescan_here();
     void accept();
-    void request(bool keep_page = false);
+    void request();
     void navigate(std::wstring path, std::wstring reveal = {}, std::size_t others_limit = 0,
                   bool shared = false);
     void move_history(int delta);
@@ -145,8 +145,8 @@ private:
     void paint(HDC dc, const RECT* dirty = nullptr);
     void header();
     void toolbar();
-    void map_panel(Box bounds);
-    void list_panel(Box bounds);
+    void map_panel(Box bounds, const MemberSlice& members);
+    void list_panel(Box bounds, MemberSlice& members);
     void footer();
     bool modal() const { return action_ == Action::preview || action_ == Action::receipt; }
     bool busy() const { return action_ == Action::preparing || action_ == Action::running; }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SpaceSprint VERSION 0.4.5 LANGUAGES CXX)
+project(SpaceSprint VERSION 0.4.6 LANGUAGES CXX)
 if(NOT WIN32)
     message(FATAL_ERROR "SpaceSprint requires the Windows SDK")
 endif()

@@ -178,14 +178,15 @@ void Window::details() {
 void Window::help() {
     MessageBoxW(hwnd_,
         L"双击目录进入，双击文件定位到所在目录。右键可打开位置或复制路径。\n"
-        L"单击「其他项目」查看该块明细，双击其中的文件在资源管理器中定位。\n"
+        L"单击「其他项目」展开明细。滚轮连续浏览，Home / End 跳到首尾。\n"
+        L"左侧跟随右侧列表，双击其中的文件可在资源管理器中定位。\n"
         L"Ctrl + 单击或空格键可跨目录多选，Ctrl + C 复制路径。\n\n"
         L"Ctrl + O    选择目录\nCtrl + F    筛选右侧列表\n"
         L"Alt + ← / →    回退或前进\nBackspace    回到上层\n"
         L"F5    重新扫描根目录\nShift + F5    只刷新当前子树\nEsc    清除筛选或选择\n\n"
         L"筛选示例   *.zip >100 MiB    或    \"project files\" >=10MB\n"
-        L"多个条件须同时命中，图中面积仍代表完整的当前目录。\n\n"
-        L"Ctrl + A  选择右侧当前页（排行最多 100 项）\n"
+        L"多个条件须同时命中。「其他项目」中两侧同步筛选。\n\n"
+        L"Ctrl + A  选择右侧全部匹配项（含屏幕外的项目，排行最多 100 项）\n"
         L"Delete  预览移入回收站    Shift + Delete  预览永久删除\n"
         L"两种操作均需点击确认。永久删除无法撤销。\n"
         L"默认监听当前扫描范围的外部变更，可点「实时更新」暂停。",
@@ -291,11 +292,9 @@ void Window::click(const Hit& h, bool twice, bool ctrl) {
         focus_.reset();
         request(); break;
     case Part::previous_members: case Part::next_members:
-        if (view() && query_.others_limit) {
-            const auto page=view()->others_page;
-            query_.others_page=h.part==Part::next_members ? page+1 : page ? page-1 : 0;
+        if (view() && view()->query.others_limit) {
             focus_.reset();
-            request(true);
+            scroll(scroll_+(h.part==Part::next_members ? list_box_.h : -list_box_.h));
         }
         break;
     case Part::search:
@@ -378,12 +377,13 @@ bool Window::key(WPARAM code) {
     if (code==VK_SPACE && focus_) { const auto item=*focus_; toggle(item); return true; }
     if (code==VK_TAB) { SetFocus(edit_); return true; }
     if (code==VK_PRIOR || code==VK_NEXT) {
-        scroll(scroll_+(code==VK_PRIOR?-1:1)*list_box_.h*.9f);
+        scroll(scroll_+(code==VK_PRIOR?-1:1)*list_box_.h*(view()->query.others_limit?1.f:.9f));
         return true;
     }
     const auto count=view()->row_count();
     if (count && (code==VK_DOWN||code==VK_UP||code==VK_HOME||code==VK_END)) {
-        auto i=std::size_t{0};
+        auto i=view()->query.others_limit && code!=VK_HOME ?
+            (std::min)(count-1,static_cast<std::size_t>(std::round(scroll_/item_height_))) : std::size_t{0};
         if (code==VK_END) i=count-1;
         else if (code!=VK_HOME && focus_) {
             const auto match=view()->find_row(focus_->path);

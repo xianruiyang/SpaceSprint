@@ -137,7 +137,7 @@ void Selection::select_all(const View& view) {
         next->bulk = view.direct;
         next->count = view.direct->size();
     } else {
-        // Ranking, aggregate pages and small lists have bounded row counts.
+        // Ranking and small lists have bounded row counts.
         for (const auto& row : view.rows) {
             if (row.path.empty() || (row.kind != Kind::folder && row.kind != Kind::file)) continue;
             next->extra.try_emplace(row.path, Identity{row.id, row.volume_serial, row.kind});
@@ -243,7 +243,8 @@ std::optional<Selection> Projector::reconcile(const Snapshot& data, const Select
     auto& next = result.write();
     if (old.bulk && old.bulk->volume == data.volume_serial) {
         const auto& rows = *old.bulk;
-        if (visible.direct && visible.location == rows.location && visible.query.filter.empty()) {
+        if (visible.direct && !visible.query.others_limit && visible.location == rows.location &&
+            visible.query.filter.empty()) {
             // An unfiltered list covers every direct child. Rebind survivors
             // to it, so that an old set of names cannot hold a stale view alive.
             const auto& current = *visible.direct;
