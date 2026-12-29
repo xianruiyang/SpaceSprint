@@ -71,6 +71,10 @@ private:
     ResultAction pending_result_ = ResultAction::none;
     std::optional<float> filter_origin_;
     Selection marks_;
+    MapMode map_mode_ = MapMode::replace;
+    std::optional<MapDrag> map_drag_;
+    Box map_box_{};
+    MapLayout map_layout_;
     std::wstring filter_;
     std::wstring caption_;
     std::wstring notice_;
@@ -116,6 +120,7 @@ private:
     void redraw_body();
     void redraw_list();
     RECT list_rect() const;
+    RECT map_rect() const;
     RECT progress_rect() const;
     Box panel_bounds() const;
     RECT status_rect() const;
@@ -156,8 +161,15 @@ private:
     void select_results(ResultAction action);
     bool results_current() const;
     void reveal_row(std::size_t index);
+    void page_members(bool forward);
     void selection_changed();
-    void toggle(const Row& row);
+    void toggle(const Row& row, bool keep_cursor = false);
+    void toggle_map_item(const Row& row);
+    MapMode drag_mode(WPARAM keys) const;
+    void move_map_drag(float x, float y, WPARAM keys);
+    void finish_map_drag();
+    void cancel_map_drag();
+    void draw_map_drag();
     void activate(const Row& row);
     void show_item(const Row& row);
     void copy(bool selection);
@@ -180,8 +192,9 @@ private:
     void header();
     void progress_line();
     void toolbar();
-    void map_panel(Box bounds, const MemberSlice& members);
-    void list_panel(Box bounds, MemberSlice& members);
+    void map_panel(Box bounds);
+    void map_contents();
+    void list_panel(Box bounds);
     void footer();
     bool modal() const { return action_ == Action::preview || action_ == Action::receipt; }
     bool busy() const { return action_ == Action::preparing || action_ == Action::running; }

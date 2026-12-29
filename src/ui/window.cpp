@@ -163,6 +163,11 @@ RECT Window::list_rect() const {
     return {px(b.x,scale_)-1,px(b.y,scale_)-1,px(b.right(),scale_)+1,px(b.bottom(),scale_)+1};
 }
 
+RECT Window::map_rect() const {
+    const auto b=map_box_;
+    return {px(b.x,scale_)-1,px(b.y,scale_)-1,px(b.right(),scale_)+1,px(b.bottom(),scale_)+1};
+}
+
 void Window::redraw_list() {
     if (!view() || modal() || view()->query.others_limit || list_panel_box_.w<=0) {
         redraw_body();
@@ -300,6 +305,7 @@ void Window::toast(std::wstring text, Icon icon, bool status_only) {
 
 void Window::open(std::wstring path, bool reload) {
     if (modal()) return;
+    cancel_map_drag();
     try { path = detail::absolute_path(path); }
     catch (...) { toast(L"无法识别目录路径",Icon::warning); return; }
     end_address();
@@ -309,6 +315,7 @@ void Window::open(std::wstring path, bool reload) {
     range_anchor_.reset();
     pending_result_=ResultAction::none;
     if (!reload) {
+        map_mode_=MapMode::replace;
         position_ = 0;
         history_.clear();
         query_.location.clear();
@@ -458,7 +465,8 @@ void Window::accept() {
             const auto match = v->find_row(focus_->path);
             std::optional<Row> row;
             if (match != v->row_count()) row = v->row_at(match);
-            const Row* current = row ? &*row : find_tile(v->tiles,focus_->path);
+            const Row* current = row ? &*row :
+                v->map_candidates ? find_tile(*v->map_candidates,focus_->path) : nullptr;
             if (current && current->id == focus_->id && current->volume_serial == focus_->volume_serial)
                 focus_ = *current;
             else if (current || replaced) focus_.reset();
@@ -485,6 +493,7 @@ void Window::accept() {
 }
 
 void Window::request() {
+    cancel_map_drag();
     hide_tip();
     range_anchor_.reset();
     pending_result_=ResultAction::none;
@@ -607,7 +616,10 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
     const float y = static_cast<float>(GET_Y_LPARAM(lp)) / scale_;
     switch (msg) {
     case WM_CREATE: init(); return 0;
-    case WM_ACTIVATE: if (LOWORD(wp)==WA_INACTIVE) hide_tip(); break;
+    case WM_ACTIVATE:
+        if (LOWORD(wp)==WA_INACTIVE) { hide_tip(); cancel_map_drag(); }
+        break;
+    case WM_CANCELMODE: cancel_map_drag(); break;
     // The visible frame is client-drawn. Acknowledge activation without
     // letting the theme paint over it. Windows owns the minimized icon.
     case WM_NCPAINT: return 0;
@@ -640,6 +652,7 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DPICHANGED: {
+        cancel_map_drag();
         scale_ = static_cast<float>(HIWORD(wp))/96;
         const auto* r = reinterpret_cast<RECT*>(lp);
         SetWindowPos(hwnd_,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
@@ -648,7 +661,9 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SIZE:
+        cancel_map_drag();
         hide_tip();
+        hover_={};
         if (wp != SIZE_MINIMIZED) {
             width_ = static_cast<float>(LOWORD(lp))/scale_;
             height_ = static_cast<float>(HIWORD(lp))/scale_;
@@ -730,12 +745,14 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
     case view_ready: accept(); return 0;
     case folders_changed: watch_event(); return 0;
     case folder_picked: picker_done(); return 0;
-    case cleanup_ready: cleanup_done(); return 0;
+    case cleanup_ready: cancel_map_drag(); cleanup_done(); return 0;
     case clipboard_ready:
         if (auto notice = clipboard_.finish(hwnd_); !notice.empty()) toast(std::move(notice),Icon::copy,true);
         return 0;
     case WM_MOUSEMOVE:
-        if (down_ && press_.part==Part::page_track) {
+        if (map_drag_) {
+            move_map_drag(x,y,wp);
+        } else if (down_ && press_.part==Part::page_track) {
             seek_page(x);
         } else if (resizing_list_) {
             const auto next=std::round(drag_scroll_+divider_grab_-x);
@@ -757,7 +774,8 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETCURSOR:
         if (LOWORD(lp)==HTCLIENT) {
             const auto hand=hover_.part!=Part::empty && hover_.part!=Part::scroll && hover_.part!=Part::manifest_row;
-            SetCursor(LoadCursorW(nullptr,resizing_list_ || hover_.part==Part::divider?IDC_SIZEWE:hand?IDC_HAND:IDC_ARROW));
+            SetCursor(LoadCursorW(nullptr,resizing_list_ || hover_.part==Part::divider?IDC_SIZEWE:
+                (map_drag_ && map_drag_->active) || hover_.part==Part::map_area?IDC_CROSS:hand?IDC_HAND:IDC_ARROW));
             return TRUE;
         }
         break;
@@ -765,7 +783,8 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         hide_tip();
         SetFocus(hwnd_);
         // Aggregate tiles navigate on the first click. The new map may already be under the cursor.
-        if (msg==WM_LBUTTONDBLCLK && (press_.part==Part::group_entry ||
+        const bool normal=map_mode_==MapMode::replace && !(wp&(MK_CONTROL|MK_SHIFT));
+        if (msg==WM_LBUTTONDBLCLK && ((normal && press_.part==Part::group_entry) ||
             (press_.part==Part::tile && press_.row.path.empty()))) return 0;
         press_=hit(x,y);
         if (entering_path_ && press_.part!=Part::address && press_.part!=Part::submit_address &&
@@ -781,13 +800,17 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
             redraw_body();
             return 0;
         }
-        if (msg == WM_LBUTTONDBLCLK && (press_.part == Part::tile || press_.part == Part::list_item)) {
+        if (msg == WM_LBUTTONDBLCLK && (press_.part == Part::list_item ||
+            (press_.part == Part::tile && normal))) {
             click(press_,true,false);
             return 0;
         }
         down_=true;
         SetCapture(hwnd_);
-        if (press_.part==Part::page_track) {
+        if (press_.part==Part::tile || press_.part==Part::tile_mark ||
+            press_.part==Part::group_entry || press_.part==Part::map_area) {
+            map_drag_=MapDrag{x,y,drag_mode(wp)};
+        } else if (press_.part==Part::page_track) {
             seek_page(x);
         } else if (press_.part==Part::divider) {
             resizing_list_=true;
@@ -803,18 +826,25 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP:
         if (down_) {
             const auto clicked = press_;
-            const bool invoke=!dragging_ && !resizing_list_ && clicked.same(hit(x,y));
+            if (map_drag_) move_map_drag(x,y,wp);
+            const bool boxed=map_drag_ && map_drag_->active;
+            const bool invoke=!boxed && !dragging_ && !resizing_list_ && clicked.same(hit(x,y));
+            if (boxed) finish_map_drag();
+            map_drag_.reset();
             down_=dragging_=resizing_list_=false;
             ReleaseCapture();
+            if (boxed) hover(x,y);
             if (invoke) click(clicked,false,(wp & MK_CONTROL)!=0,(wp & MK_SHIFT)!=0);
             if (awaiting_) accept();
         }
         return 0;
     case WM_CAPTURECHANGED:
+        cancel_map_drag();
         if (dragging_ || resizing_list_) redraw_body();
         down_=dragging_=resizing_list_=false; return 0;
     case WM_MOUSEWHEEL:
         hide_tip();
+        if (map_drag_) return 0;
         if (modal()) {
             page_wheel_+=GET_WHEEL_DELTA_WPARAM(wp);
             const auto steps=page_wheel_/WHEEL_DELTA;
@@ -825,11 +855,26 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_XBUTTONUP: if (!modal()) move_history(GET_XBUTTON_WPARAM(wp)==XBUTTON1 ? -1:1); return TRUE;
     case WM_CONTEXTMENU: {
+        if (map_drag_) { cancel_map_drag(); return 0; }
         POINT screen{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
         context(screen);
         return 0;
     }
-    case WM_KEYDOWN: case WM_SYSKEYDOWN:
+    case WM_KEYUP: case WM_KEYDOWN:
+        if (map_drag_ && (wp==VK_CONTROL || wp==VK_SHIFT)) {
+            const bool ctrl=wp==VK_CONTROL ? msg==WM_KEYDOWN : GetKeyState(VK_CONTROL)<0;
+            const bool shift=wp==VK_SHIFT ? msg==WM_KEYDOWN : GetKeyState(VK_SHIFT)<0;
+            const auto mode=drag_mode((ctrl?MK_CONTROL:0)|(shift?MK_SHIFT:0));
+            if (map_drag_->mode!=mode) {
+                map_drag_->mode=mode;
+                const auto rect=map_rect();
+                InvalidateRect(hwnd_,&rect,FALSE);
+            }
+            return 0;
+        }
+        if (msg==WM_KEYUP) break;
+        [[fallthrough]];
+    case WM_SYSKEYDOWN:
         hide_tip();
         if (key(wp)) return 0;
         break;

@@ -19,9 +19,9 @@ namespace spacesprint::ui {
 namespace {
 
 constexpr std::size_t ranking_limit = 100;
-constexpr std::size_t tile_limit = 20;
-constexpr std::size_t child_limit = 14;
-constexpr std::size_t detail_limit = 8;
+// Bound the worker's snapshot, not the number of rectangles on screen.
+// At each depth sibling folders share this budget in proportion to their bytes.
+constexpr std::size_t map_candidate_budget = 2048;
 constexpr std::size_t inline_row_limit = 512;
 
 struct Obsolescence {
@@ -495,7 +495,7 @@ struct Projector::State {
     std::vector<Index> scoped_entries;
     Index tile_directory = none;
     SortBy tile_sort = SortBy::allocated;
-    std::vector<Tile> static_tiles;
+    std::shared_ptr<const std::vector<Tile>> static_tiles;
 
     bool ingest(const Snapshot& data, bool final, const Obsolescence& stop) {
         if (links->matches(data)) return true;
@@ -853,13 +853,9 @@ struct Projector::State {
 
     std::vector<MapRow> tile_rows(const Snapshot& data, Index directory,
         std::wstring_view path, SortBy sort, std::size_t limit,
-        const Obsolescence& stop, Listing* listing = nullptr,
-        std::vector<Tile>* preview = nullptr) const {
-        // Keep the next few candidates in the same heap. They still count
-        // towards the group and never change the cutoff used by its list.
-        const auto capacity = limit + (preview ? 5 : 0);
+        const Obsolescence& stop, Listing* listing = nullptr) const {
         std::vector<Candidate> items;
-        items.reserve(capacity);
+        items.reserve((std::min)(limit,std::size_t{64}));
         Row others;
         others.kind = Kind::others;
         others.name = L"其他项目";
@@ -887,7 +883,8 @@ struct Projector::State {
         };
         const auto add = [&](Candidate candidate) {
             if (!candidate.score) return;
-            if (const auto remainder = retain(items, candidate, capacity, order)) group(*remainder);
+            if (limit==all_map_members) group(candidate);
+            else if (const auto remainder = retain(items, candidate, limit, order)) group(*remainder);
         };
         std::size_t visited = 0;
         for (auto child = links->first_child[directory]; child != none; child = links->next_child[child]) {
@@ -905,14 +902,6 @@ struct Projector::State {
 
         if (listing) return {};
         std::sort(items.begin(), items.end(), order);
-        if (preview && items.size() > limit) {
-            preview->reserve(items.size() - limit);
-            for (auto i = limit; i < items.size(); ++i) {
-                group(items[i]);
-                preview->push_back({materialize(data, items[i], path), {}});
-            }
-            items.resize(limit);
-        }
         std::vector<MapRow> rows;
         rows.reserve(items.size() + 2);
         for (const auto candidate : items) {
@@ -1031,41 +1020,35 @@ View Projector::project(const Snapshot& data, const Query& requested, bool final
 
     if (stop.now()) return {};
     if (final && state_->tile_directory == view.directory && state_->tile_sort == query.sort) {
-        view.tiles = state_->static_tiles;
+        view.map_candidates = state_->static_tiles;
         if (stop.now()) return {};
         return view;
     }
-    std::vector<Tile> preview;
-    auto tiles = state_->tile_rows(data, view.directory, view.location, query.sort, tile_limit, stop,
-                                   nullptr, &preview);
-    if (stop.now()) return {};
     const auto scope_size = selected(view.scope.unique, query.sort);
-    view.tiles.reserve(tiles.size());
-    for (auto& row : tiles) {
-        Tile tile{std::move(row.row), {}};
-        if (tile.item.kind == Kind::others) tile.children = std::move(preview);
-        if (row.directory != none) {
-            auto children = state_->tile_rows(data, row.directory, tile.item.path,
-                query.sort, child_limit, stop);
-            tile.children.reserve(children.size());
-            for (auto& child : children) {
-                Tile branch{std::move(child.row), {}};
-                // Only read another level for branches large enough to draw on the map.
-                if (child.directory != none && selected(branch.item.size, query.sort) >= scope_size / 64) {
-                    auto details = state_->tile_rows(data, child.directory, branch.item.path,
-                        query.sort, detail_limit, stop);
-                    branch.children.reserve(details.size());
-                    for (auto& detail : details)
-                        branch.children.push_back({std::move(detail.row), {}});
-                }
-                tile.children.push_back(std::move(branch));
+    const auto collect = [&](auto&& self, Index dir, const std::wstring& parent,
+                             std::size_t budget, unsigned depth) -> std::vector<Tile> {
+        auto rows = state_->tile_rows(data, dir, parent, query.sort, budget, stop);
+        std::vector<Tile> tiles;
+        tiles.reserve(rows.size());
+        for (auto& row : rows) {
+            if (stop.canceled) return {};
+            Tile tile{std::move(row.row),{}};
+            if (depth < 2 && row.directory != none && scope_size) {
+                const auto share = static_cast<double>(selected(tile.item.size,query.sort)) / scope_size;
+                const auto allowance = static_cast<std::size_t>(share * map_candidate_budget);
+                // Skip branches too small to expand even on a large monitor.
+                if (allowance >= 5)
+                    tile.children = self(self,row.directory,tile.item.path,allowance,depth+1);
             }
+            tiles.push_back(std::move(tile));
         }
-        view.tiles.push_back(std::move(tile));
-    }
+        return tiles;
+    };
+    view.map_candidates = std::make_shared<const std::vector<Tile>>(
+        collect(collect,view.directory,view.location,map_candidate_budget,0));
     if (stop.now()) return {};
     if (final) {
-        state_->static_tiles = view.tiles;
+        state_->static_tiles = view.map_candidates;
         state_->tile_directory = view.directory;
         state_->tile_sort = query.sort;
     }

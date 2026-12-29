@@ -189,11 +189,90 @@ void Window::selection_changed() {
     if (updating_ || frame_.scanning) session_->change_selection(marks_);
 }
 
-void Window::toggle(const Row& row) {
+void Window::toggle(const Row& row,bool keep_cursor) {
     if (row.path.empty() || (row.kind!=Kind::file && row.kind!=Kind::folder)) return;
     marks_.toggle(row);
     selection_changed();
     select(row);
+    // Mouse users expect an unchecked item to lose its selection outline
+    // and not become the implicit cleanup target when the last check goes.
+    if (!keep_cursor && !marks_.contains(row)) focus_.reset();
+}
+
+void Window::toggle_map_item(const Row& row) {
+    if (!view() || row.path.empty()) return;
+    toggle(row);
+    if (focus_) {
+        const auto pos=view()->find_row(row.path);
+        if (pos<view()->row_count()) reveal_row(pos);
+    }
+}
+
+MapMode Window::drag_mode(WPARAM keys) const {
+    if ((keys&MK_CONTROL) && (keys&MK_SHIFT)) return MapMode::subtract;
+    if (keys&MK_CONTROL) return MapMode::invert;
+    if (keys&MK_SHIFT) return MapMode::append;
+    return map_mode_;
+}
+
+void Window::move_map_drag(float x,float y,WPARAM keys) {
+    auto& drag=*map_drag_;
+    const bool start=!drag.active;
+    if (start) {
+        if (std::abs(x-drag.start_x)*scale_<GetSystemMetrics(SM_CXDRAG) &&
+            std::abs(y-drag.start_y)*scale_<GetSystemMetrics(SM_CYDRAG)) return;
+        drag.active=true;
+        hover_={};
+        SetCursor(LoadCursorW(nullptr,IDC_CROSS));
+    }
+    x=std::clamp(x,map_box_.x,map_box_.right());
+    y=std::clamp(y,map_box_.y,map_box_.bottom());
+    const Box area{(std::min)(x,drag.start_x),(std::min)(y,drag.start_y),
+                   std::abs(x-drag.start_x),std::abs(y-drag.start_y)};
+    const auto mode=drag_mode(keys);
+    if (!start && mode==drag.mode && drag.area.x==area.x && drag.area.y==area.y &&
+        drag.area.w==area.w && drag.area.h==area.h)
+        return;
+    drag.mode=mode;
+    drag.area=area;
+    if (start) redraw_body(); // Clear the list hover and footer once.
+    else {
+        const auto rect=map_rect();
+        InvalidateRect(hwnd_,&rect,FALSE);
+    }
+}
+
+void Window::finish_map_drag() {
+    // Reuse the actual hit regions from the displayed map. No walking the
+    // directory tree, expanding aggregates, or editing marks on mouse move.
+    Selection next=map_drag_->mode==MapMode::replace ? Selection{} : marks_;
+    bool found=false;
+    for (const auto& h:hits_) {
+        const auto effect=map_drag_->effect(h,marks_);
+        if (effect==MapDrag::Effect::none) continue;
+        found=true;
+        if (effect==MapDrag::Effect::unmark) next.erase(h.row.path);
+        else next.toggle(h.row);
+    }
+    if (found) {
+        marks_=std::move(next);
+        selection_changed();
+        range_anchor_.reset();
+        focus_.reset();
+        receipt_bar_=false;
+        notice_.clear();
+    }
+    redraw_body();
+}
+
+void Window::cancel_map_drag() {
+    if (!map_drag_) return;
+    map_drag_.reset();
+    down_=false;
+    if (GetCapture()==hwnd_) ReleaseCapture();
+    hover_={};
+    SetCursor(LoadCursorW(nullptr,IDC_ARROW));
+    redraw_body();
 }
 
 void Window::select(const Row& row,bool extending) {
@@ -264,6 +343,16 @@ void Window::reveal_row(std::size_t index) {
     else if (top+item_height_>scroll_+list_box_.h) scroll(top+item_height_-list_box_.h);
 }
 
+void Window::page_members(bool forward) {
+    const auto& page=map_layout_.visible;
+    const auto step=page.tiles.size();
+    if (!step || !view() || !view()->query.others_limit) return;
+    if (forward ? page.first+step>=view()->row_count() : !page.first) return;
+    const auto target=forward?page.first+step:page.first>step?page.first-step:0;
+    focus_.reset();
+    scroll(static_cast<float>(target)*item_height_);
+}
+
 void Window::activate(const Row& row) {
     if (row.kind==Kind::folder) navigate(row.path);
     else if (row.kind==Kind::file) {
@@ -331,10 +420,15 @@ void Window::help() {
         L"筛选示例    *.zip >100 MiB    或    \"project files\" >=10MB\n"
         L"按 Enter 或 ↓ 选中首项，Esc 清空筛选。悬停查看完整路径。\n\n"
         L"双击目录进入，Alt + ← / → 后退或前进，Backspace 回到上层。\n"
-        L"单击「其他项目」连续浏览，Home / End 跳到首尾。\n"
-        L"拖动中间分隔线调整列表宽度，双击恢复默认宽度。\n"
+        L"放大窗口或向右拖分隔线，树图会展开更多项目。双击分隔线恢复默认宽度。\n"
+        L"单击「其他项目」查看明细，Page Up / Down 按图翻屏，Home / End 跳到首尾。\n"
         L"F5 重新扫描根目录，Shift + F5 刷新当前子树。\n\n"
-        L"Shift + 单击或方向键连续选择，Ctrl + 单击或空格跨目录勾选。\n"
+        L"点色块上的方框可勾选。打开「图上多选」后，点色块即可增减，Esc 退出。\n"
+        L"拖动框选可见项，Shift 拖框追加。已展开的目录请点标题上的方框。\n"
+        L"Ctrl 拖框或打开「框内反选」后拖框，框内逐项切换勾选，框外不变。\n"
+        L"Ctrl + Shift 拖框或打开「只取消」，只取消框内的勾选。取消整个目录请框住标题。\n"
+        L"拖动时绿色为选中，橙色为取消。松开鼠标生效，Esc 取消拖动。\n"
+        L"列表里 Shift + 单击或方向键连续选择，Ctrl + 单击或空格跨目录勾选。\n"
         L"Ctrl + A 选中全部匹配行（含屏幕外的行，排行最多 100 项）。\n"
         L"Ctrl + C 复制路径或完整清单，Esc 清空选择或取消预览。\n"
         L"Delete 预览回收，Shift + Delete 预览永久删除。永久删除不可撤销。\n"
@@ -362,9 +456,9 @@ void Window::hover(float x, float y) {
     hover_=std::move(h);
     const auto part=hover_.part;
     if (part==Part::list_item || part==Part::mark || part==Part::tile || part==Part::group_entry ||
-        part==Part::manifest_row || part==Part::address) SetTimer(hwnd_,tip_timer,550,nullptr);
+        part==Part::tile_mark || part==Part::manifest_row || part==Part::address) SetTimer(hwnd_,tip_timer,550,nullptr);
     const auto hand=part!=Part::empty && part!=Part::scroll && part!=Part::manifest_row;
-    SetCursor(LoadCursorW(nullptr,part==Part::divider?IDC_SIZEWE:hand?IDC_HAND:IDC_ARROW));
+    SetCursor(LoadCursorW(nullptr,part==Part::divider?IDC_SIZEWE:part==Part::map_area?IDC_CROSS:hand?IDC_HAND:IDC_ARROW));
     if (panel || footer_only) redraw_status();
     else if (body_only) redraw_body();
     else redraw();
@@ -404,10 +498,13 @@ void Window::context(POINT screen) {
     if ((h.part==Part::tile && h.row.kind==Kind::others) || h.part==Part::group_entry) {
         auto menu=CreatePopupMenu();
         menu_item(menu,1,h.part==Part::group_entry?L"在其他项目中定位":L"查看其他项目明细");
-        if (popup(menu,screen)==1) click(h,false,false);
+        if (popup(menu,screen)==1) {
+            if (h.part==Part::group_entry) navigate(parent_of(h.row.path),h.row.path,h.index);
+            else activate(h.row);
+        }
         return;
     }
-    const bool item=(h.part==Part::tile||h.part==Part::list_item||h.part==Part::mark) &&
+    const bool item=(h.part==Part::tile||h.part==Part::tile_mark||h.part==Part::list_item||h.part==Part::mark) &&
         (h.row.kind==Kind::file||h.row.kind==Kind::folder);
     const auto target=item?h.row:view()->trail.back();
     if (item) select(target);
@@ -444,6 +541,12 @@ void Window::context(POINT screen) {
 
 void Window::click(const Hit& h, bool twice, bool ctrl, bool shift) {
     if (cleanup_click(h.part)) return;
+    // A short drag may resolve to a click. Never add an item in subtract mode.
+    if ((h.part==Part::tile || h.part==Part::tile_mark || h.part==Part::group_entry) &&
+        !h.row.path.empty() && drag_mode((ctrl?MK_CONTROL:0)|(shift?MK_SHIFT:0))==MapMode::subtract) {
+        if (marks_.contains(h.row)) toggle(h.row);
+        return;
+    }
     switch(h.part) {
     case Part::address: begin_address(); break;
     case Part::submit_address: submit_address(); break;
@@ -477,10 +580,7 @@ void Window::click(const Hit& h, bool twice, bool ctrl, bool shift) {
         focus_.reset();
         request(); break;
     case Part::previous_members: case Part::next_members:
-        if (view() && view()->query.others_limit) {
-            focus_.reset();
-            scroll(scroll_+(h.part==Part::next_members ? list_box_.h : -list_box_.h));
-        }
+        page_members(h.part==Part::next_members);
         break;
     case Part::search:
         SetFocus(edit_);
@@ -492,17 +592,34 @@ void Window::click(const Hit& h, bool twice, bool ctrl, bool shift) {
     case Part::copy: copy(!marks_.empty()); break;
     case Part::locate: if (focus_) show_item(*focus_); break;
     case Part::mark: if (shift) extend_selection(h.row); else toggle(h.row); break;
+    case Part::map_multi: case Part::map_invert: case Part::map_subtract: {
+        const auto mode=h.part==Part::map_multi ? MapMode::append :
+                        h.part==Part::map_invert ? MapMode::invert : MapMode::subtract;
+        map_mode_=map_mode_==mode ? MapMode::replace : mode;
+        if (map_mode_!=MapMode::replace) { focus_.reset(); range_anchor_.reset(); }
+        notice_.clear();
+        hover_={};
+        redraw_body();
+        break;
+    }
+    case Part::map_area:
+        focus_.reset(); range_anchor_.reset(); redraw_body(); break;
+    case Part::tile_mark: toggle_map_item(h.row); break;
     case Part::group_entry:
-        if (view()) navigate(view()->location,h.row.path,h.index);
+        if (map_mode_!=MapMode::replace || ctrl) toggle_map_item(h.row);
+        else if (view()) navigate(parent_of(h.row.path),h.row.path,h.index);
         break;
     case Part::list_item: case Part::tile:
-        if (shift && (h.part==Part::list_item || (view() && view()->query.others_limit))) extend_selection(h.row);
+        if (h.part==Part::tile && !h.row.path.empty() && (map_mode_!=MapMode::replace || ctrl)) toggle_map_item(h.row);
+        else if (shift && (h.part==Part::list_item || (view() && view()->query.others_limit))) extend_selection(h.row);
         else if (twice) { stable_until_=0; activate(h.row); }
         else if (ctrl) toggle(h.row);
         else if (h.row.kind==Kind::others||h.row.kind==Kind::shared) activate(h.row);
         else {
             stable_until_=GetTickCount64()+GetDoubleClickTime();
             select(h.row);
+            if (h.part==Part::tile && view() && view()->query.others_limit)
+                reveal_row(map_layout_.visible.first+h.index);
         }
         break;
     default: break;
@@ -513,6 +630,11 @@ bool Window::key(WPARAM code) {
     const bool ctrl=GetKeyState(VK_CONTROL)<0;
     const bool alt=GetKeyState(VK_MENU)<0;
     const bool shift=GetKeyState(VK_SHIFT)<0;
+    if (map_drag_) {
+        if (code==VK_ESCAPE) { cancel_map_drag(); return true; }
+        if (code==VK_SHIFT || code==VK_CONTROL || code==VK_MENU) return false;
+        cancel_map_drag();
+    }
     if (modal()) {
         if (code==VK_ESCAPE) close_panel();
         else if (code==VK_HOME) go_to_page(0);
@@ -525,6 +647,7 @@ bool Window::key(WPARAM code) {
         return true;
     }
     if (code==VK_ESCAPE && busy()) { task_->progress.cancel=true; redraw_body(); return true; }
+    if (code==VK_ESCAPE && map_mode_!=MapMode::replace) { map_mode_=MapMode::replace; redraw_body(); return true; }
     if (code==VK_F1) { help(); return true; }
     if (code=='L' && ctrl) { begin_address(); return true; }
     if (code=='H' && ctrl) {
@@ -567,10 +690,14 @@ bool Window::key(WPARAM code) {
     if (code==VK_BACK || (code==VK_UP && alt)) { up(); return true; }
     if ((code==VK_LEFT||code==VK_RIGHT) && alt) { move_history(code==VK_LEFT?-1:1); return true; }
     if (code==VK_RETURN && focus_) { const auto item=*focus_; activate(item); return true; }
-    if (code==VK_SPACE && focus_) { const auto item=*focus_; toggle(item); return true; }
+    if (code==VK_SPACE && focus_) { const auto item=*focus_; toggle(item,true); return true; }
     if (code==VK_TAB) { SetFocus(edit_); return true; }
+    if (!shift && (code==VK_PRIOR || code==VK_NEXT) && view()->query.others_limit) {
+        page_members(code==VK_NEXT);
+        return true;
+    }
     if (!shift && !focus_ && (code==VK_PRIOR || code==VK_NEXT)) {
-        scroll(scroll_+(code==VK_PRIOR?-1:1)*list_box_.h*(view()->query.others_limit?1.f:.9f));
+        scroll(scroll_+(code==VK_PRIOR?-1:1)*list_box_.h*.9f);
         return true;
     }
     const auto count=view()->row_count();
@@ -585,7 +712,8 @@ bool Window::key(WPARAM code) {
                 i=match;
                 if(code==VK_UP && i) --i;
                 if(code==VK_DOWN && i+1<count) ++i;
-                const auto step=static_cast<std::size_t>(std::round(list_box_.h/item_height_));
+                const auto step=view()->query.others_limit?map_layout_.visible.tiles.size():
+                    static_cast<std::size_t>(std::round(list_box_.h/item_height_));
                 if (code==VK_NEXT) i=(std::min)(count-1,i+step);
                 if (code==VK_PRIOR) i=i>step?i-step:0;
             }

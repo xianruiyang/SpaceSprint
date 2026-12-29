@@ -17,6 +17,10 @@ namespace spacesprint::ui {
 
 enum class Kind { folder, file, others, shared };
 
+// Zero already means the regular directory view. This cutoff opens the
+// full group when even its largest member is too small for its own cell.
+inline constexpr std::size_t all_map_members = none;
+
 struct Row {
     Kind kind = Kind::file;
     std::wstring name;
@@ -55,7 +59,9 @@ struct View {
     std::vector<Row> trail; // From the scan root through the current folder.
     Usage total;
     Usage scope;
-    std::vector<Tile> tiles;
+    // Bounded, sorted candidates shared across filter changes. The actual
+    // visible prefix is chosen separately for each on-screen rectangle.
+    std::shared_ptr<const std::vector<Tile>> map_candidates;
     std::vector<Row> rows;
     std::shared_ptr<const DirectRows> direct;
     std::size_t row_count() const noexcept;

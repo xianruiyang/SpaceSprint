@@ -29,7 +29,7 @@ void Window::prepare_cleanup(cleanup::Mode mode, bool retry, const Row* only) {
     else if (!marks_.empty()) selected = marks_;
     else if (focus_ && (focus_->kind == Kind::file || focus_->kind == Kind::folder)) single = target_of(*focus_);
     const auto count = failed ? failed->failed + failed->cancelled : single ? 1 : selected.size();
-    if (!count) { toast(L"请先选择文件或目录，按住 Ctrl 可多选。"); return; }
+    if (!count) { toast(L"请勾选色块或列表中的项目，也可以在图上拖动框选。"); return; }
     if (GetFocus() != hwnd_) SetFocus(hwnd_);
     stable_until_ = 0;
     task_ = std::make_shared<CleanupTask>();
