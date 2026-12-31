@@ -18,7 +18,9 @@ enum class Part {
     choose_drive, help, watch, recycle, permanent, stop_cleanup, confirm_cleanup, dismiss,
     previous_page, next_page, copy_manifest, receipt, retry, previous_members, next_members,
     address, submit_address, cancel_address, divider, manifest_row, next_problem, page_track,
-    group_entry, tile_mark, map_multi, map_invert, map_subtract, map_area
+    group_entry, tile_mark, map_multi, map_invert, map_subtract, map_area,
+    zoom_out, zoom_in, zoom_fit, pan_map, undo_map, map_groups, member_track,
+    first_members, last_members, map_horizontal, map_vertical
 };
 
 struct Hit {
@@ -37,6 +39,19 @@ struct Hit {
 
 enum class MapMode { replace, append, invert, subtract };
 
+// Pan is expressed in viewport widths/heights. A resize keeps the same
+// normalized center, and a pan can reuse the layout at its current scale.
+struct MapViewport {
+    static constexpr int levels[]{100,125,150,175,200,250,300,400};
+    static constexpr int max_level=static_cast<int>(sizeof(levels)/sizeof(levels[0]))-1;
+    int level=0;
+    float x=0, y=0;
+    float factor() const { return levels[level]/100.f; }
+    Box layout(Box viewport) const;
+    Box screen(Box cell,Box viewport) const;
+    void place(float left,float top);
+};
+
 struct MapDrag {
     float start_x, start_y;
     MapMode mode;
@@ -44,6 +59,7 @@ struct MapDrag {
     Box area{};
 
     enum class Effect { none, mark, unmark };
+    bool touches(Box bounds) const;
     Effect effect(const Hit& hit, const Selection& marks) const;
 };
 
@@ -67,6 +83,8 @@ struct MapCell {
     std::vector<MapCell> children;
     Box bounds{};
     bool compact = false;
+    Box label_box(Box screen, bool nested) const;
+    Box hit_box(Box label, Box clip) const;
 };
 
 Color path_color(const std::vector<MapCell>& tiles, const Row& entry);
@@ -75,13 +93,17 @@ struct MemberSlice {
     std::size_t first = 0;
     std::vector<MapCell> tiles;
     bool bars = false;
+    std::size_t page_size = 0;
 };
 
 struct MapLayout {
     MemberSlice visible;
+    std::vector<Row> groups;
     void fit(const View& view, Box bounds);
+    const MapCell* find(const Row& row) const;
+    static std::size_t page_capacity(Box viewport, std::size_t list_rows);
     void show_members(const std::shared_ptr<const View>& view, Box bounds,
-                      std::size_t first, std::size_t list_rows);
+                      std::size_t member, std::size_t capacity);
 private:
     std::weak_ptr<const std::vector<Tile>> source_;
     std::weak_ptr<const View> members_;
@@ -90,6 +112,6 @@ private:
 
 void draw_treemap(Canvas& canvas, const View& view, const MemberSlice& members, Box box,
                   std::vector<Hit>& hits, const Hit& hover, const std::wstring& focus,
-                  const Selection& marks, MapMode mode);
+                  const Selection& marks, MapMode mode, const MapViewport& viewport, const MapDrag* drag);
 
 } // namespace spacesprint::ui

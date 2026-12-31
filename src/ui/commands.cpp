@@ -183,6 +183,7 @@ void Window::crumbs(const Box& box) {
 }
 
 void Window::selection_changed() {
+    undo_marks_.reset();
     pending_result_=ResultAction::none;
     // Only a pending scan can publish a reconciled selection. The common
     // idle key path does not have to lock the worker's request queue.
@@ -255,8 +256,10 @@ void Window::finish_map_drag() {
         else next.toggle(h.row);
     }
     if (found) {
+        auto previous=std::move(marks_);
         marks_=std::move(next);
         selection_changed();
+        undo_marks_=std::move(previous);
         range_anchor_.reset();
         focus_.reset();
         receipt_bar_=false;
@@ -266,6 +269,7 @@ void Window::finish_map_drag() {
 }
 
 void Window::cancel_map_drag() {
+    if (pan_) end_pan(true);
     if (!map_drag_) return;
     map_drag_.reset();
     down_=false;
@@ -279,6 +283,11 @@ void Window::select(const Row& row,bool extending) {
     if (!extending) range_anchor_.reset();
     pending_result_=ResultAction::none;
     focus_=row;
+    if (view() && view()->query.others_limit) {
+        const auto i=view()->find_row(row.path);
+        if (i<view()->row_count()) member_anchor_=i;
+    }
+    center_map_item(row);
     receipt_bar_=false;
     notice_.clear();
     redraw_body();
@@ -341,16 +350,7 @@ void Window::reveal_row(std::size_t index) {
     const auto top=static_cast<float>(index)*item_height_;
     if (top<scroll_) scroll(top);
     else if (top+item_height_>scroll_+list_box_.h) scroll(top+item_height_-list_box_.h);
-}
-
-void Window::page_members(bool forward) {
-    const auto& page=map_layout_.visible;
-    const auto step=page.tiles.size();
-    if (!step || !view() || !view()->query.others_limit) return;
-    if (forward ? page.first+step>=view()->row_count() : !page.first) return;
-    const auto target=forward?page.first+step:page.first>step?page.first-step:0;
-    focus_.reset();
-    scroll(static_cast<float>(target)*item_height_);
+    if (view() && view()->query.others_limit) member_anchor_=index;
 }
 
 void Window::activate(const Row& row) {
@@ -420,14 +420,16 @@ void Window::help() {
         L"筛选示例    *.zip >100 MiB    或    \"project files\" >=10MB\n"
         L"按 Enter 或 ↓ 选中首项，Esc 清空筛选。悬停查看完整路径。\n\n"
         L"双击目录进入，Alt + ← / → 后退或前进，Backspace 回到上层。\n"
-        L"放大窗口或向右拖分隔线，树图会展开更多项目。双击分隔线恢复默认宽度。\n"
-        L"单击「其他项目」查看明细，Page Up / Down 按图翻屏，Home / End 跳到首尾。\n"
+        L"在树图上滚轮缩放，Ctrl + 加号或减号调整比例，点百分比或 Ctrl + 0 恢复全图。\n"
+        L"放大后按住中键拖动或点「平移」。放大窗口或向右拖分隔线也能显示更多项目。\n"
+        L"点「其他项目」查看明细，图上滚轮翻屏，Ctrl + 滚轮缩放，右侧滚动查看列表。\n"
+        L"拖动翻页条或按 Page Up / Down 翻屏，Home / End 跳到首尾。\n"
         L"F5 重新扫描根目录，Shift + F5 刷新当前子树。\n\n"
         L"点色块上的方框可勾选。打开「图上多选」后，点色块即可增减，Esc 退出。\n"
         L"拖动框选可见项，Shift 拖框追加。已展开的目录请点标题上的方框。\n"
         L"Ctrl 拖框或打开「框内反选」后拖框，框内逐项切换勾选，框外不变。\n"
         L"Ctrl + Shift 拖框或打开「只取消」，只取消框内的勾选。取消整个目录请框住标题。\n"
-        L"拖动时绿色为选中，橙色为取消。松开鼠标生效，Esc 取消拖动。\n"
+        L"拖动时绿色为选中，橙色为取消。Esc 取消拖动，Ctrl + Z 撤销最近一次框选。\n"
         L"列表里 Shift + 单击或方向键连续选择，Ctrl + 单击或空格跨目录勾选。\n"
         L"Ctrl + A 选中全部匹配行（含屏幕外的行，排行最多 100 项）。\n"
         L"Ctrl + C 复制路径或完整清单，Esc 清空选择或取消预览。\n"
@@ -458,7 +460,9 @@ void Window::hover(float x, float y) {
     if (part==Part::list_item || part==Part::mark || part==Part::tile || part==Part::group_entry ||
         part==Part::tile_mark || part==Part::manifest_row || part==Part::address) SetTimer(hwnd_,tip_timer,550,nullptr);
     const auto hand=part!=Part::empty && part!=Part::scroll && part!=Part::manifest_row;
-    SetCursor(LoadCursorW(nullptr,part==Part::divider?IDC_SIZEWE:part==Part::map_area?IDC_CROSS:hand?IDC_HAND:IDC_ARROW));
+    SetCursor(LoadCursorW(nullptr,part==Part::map_horizontal?IDC_SIZEWE:part==Part::map_vertical?IDC_SIZENS:
+        hand_mode_ && map_box_.contains(x,y)?IDC_SIZEALL:
+        part==Part::divider?IDC_SIZEWE:part==Part::map_area?IDC_CROSS:hand?IDC_HAND:IDC_ARROW));
     if (panel || footer_only) redraw_status();
     else if (body_only) redraw_body();
     else redraw();
@@ -468,6 +472,7 @@ void Window::scroll(float offset) {
     const auto next=std::clamp(offset,0.f,max_scroll_);
     if (next==scroll_) return;
     hide_tip();
+    member_anchor_.reset();
     const bool linked=hover_.part!=Part::empty && hover_.part!=Part::scroll;
     scroll_=next;
     hover_={};
@@ -580,8 +585,24 @@ void Window::click(const Hit& h, bool twice, bool ctrl, bool shift) {
         focus_.reset();
         request(); break;
     case Part::previous_members: case Part::next_members:
-        page_members(h.part==Part::next_members);
+        page_members(h.part==Part::next_members?1:-1);
         break;
+    case Part::first_members: jump_members(0); break;
+    case Part::last_members: jump_members(none); break;
+    case Part::map_groups: browse_groups(h.bounds); break;
+    case Part::zoom_in: case Part::zoom_out: case Part::zoom_fit:
+        zoom_map(h.part==Part::zoom_fit?0:viewport_.level+(h.part==Part::zoom_in?1:-1),
+                 map_box_.cx(),map_box_.cy());
+        break;
+    case Part::pan_map:
+        if (viewport_.level) {
+            hand_mode_=!hand_mode_;
+            if (hand_mode_) map_mode_=MapMode::replace;
+            hover_={};
+            redraw_body();
+        }
+        break;
+    case Part::undo_map: undo_map_selection(); break;
     case Part::search:
         SetFocus(edit_);
         break;
@@ -593,6 +614,7 @@ void Window::click(const Hit& h, bool twice, bool ctrl, bool shift) {
     case Part::locate: if (focus_) show_item(*focus_); break;
     case Part::mark: if (shift) extend_selection(h.row); else toggle(h.row); break;
     case Part::map_multi: case Part::map_invert: case Part::map_subtract: {
+        hand_mode_=false;
         const auto mode=h.part==Part::map_multi ? MapMode::append :
                         h.part==Part::map_invert ? MapMode::invert : MapMode::subtract;
         map_mode_=map_mode_==mode ? MapMode::replace : mode;
@@ -630,6 +652,10 @@ bool Window::key(WPARAM code) {
     const bool ctrl=GetKeyState(VK_CONTROL)<0;
     const bool alt=GetKeyState(VK_MENU)<0;
     const bool shift=GetKeyState(VK_SHIFT)<0;
+    if (pan_) {
+        if (code==VK_ESCAPE) end_pan(true);
+        return true;
+    }
     if (map_drag_) {
         if (code==VK_ESCAPE) { cancel_map_drag(); return true; }
         if (code==VK_SHIFT || code==VK_CONTROL || code==VK_MENU) return false;
@@ -646,6 +672,7 @@ bool Window::key(WPARAM code) {
         else if (code==VK_F4 && alt) return false;
         return true;
     }
+    if (code==VK_ESCAPE && hand_mode_) { hand_mode_=false; hover_={}; redraw_body(); return true; }
     if (code==VK_ESCAPE && busy()) { task_->progress.cancel=true; redraw_body(); return true; }
     if (code==VK_ESCAPE && map_mode_!=MapMode::replace) { map_mode_=MapMode::replace; redraw_body(); return true; }
     if (code==VK_F1) { help(); return true; }
@@ -672,6 +699,13 @@ bool Window::key(WPARAM code) {
         return true;
     }
     if(!view()) return false;
+    if (ctrl && !alt && code=='Z') { undo_map_selection(); return true; }
+    if (ctrl && !alt && (code=='0' || code==VK_NUMPAD0 || code==VK_ADD ||
+        code==VK_SUBTRACT || code==VK_OEM_PLUS || code==VK_OEM_MINUS)) {
+        const auto step=code==VK_ADD || code==VK_OEM_PLUS?1:-1;
+        zoom_map(code=='0' || code==VK_NUMPAD0?0:viewport_.level+step,map_box_.cx(),map_box_.cy());
+        return true;
+    }
     if (code==VK_DELETE) {
         prepare_cleanup(GetKeyState(VK_SHIFT)<0 ? cleanup::Mode::permanent : cleanup::Mode::recycle);
         return true;
@@ -693,7 +727,7 @@ bool Window::key(WPARAM code) {
     if (code==VK_SPACE && focus_) { const auto item=*focus_; toggle(item,true); return true; }
     if (code==VK_TAB) { SetFocus(edit_); return true; }
     if (!shift && (code==VK_PRIOR || code==VK_NEXT) && view()->query.others_limit) {
-        page_members(code==VK_NEXT);
+        page_members(code==VK_NEXT?1:-1);
         return true;
     }
     if (!shift && !focus_ && (code==VK_PRIOR || code==VK_NEXT)) {
@@ -712,7 +746,7 @@ bool Window::key(WPARAM code) {
                 i=match;
                 if(code==VK_UP && i) --i;
                 if(code==VK_DOWN && i+1<count) ++i;
-                const auto step=view()->query.others_limit?map_layout_.visible.tiles.size():
+                const auto step=view()->query.others_limit?map_layout_.visible.page_size:
                     static_cast<std::size_t>(std::round(list_box_.h/item_height_));
                 if (code==VK_NEXT) i=(std::min)(count-1,i+step);
                 if (code==VK_PRIOR) i=i>step?i-step:0;

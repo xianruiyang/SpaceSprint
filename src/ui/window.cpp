@@ -165,7 +165,8 @@ RECT Window::list_rect() const {
 
 RECT Window::map_rect() const {
     const auto b=map_box_;
-    return {px(b.x,scale_)-1,px(b.y,scale_)-1,px(b.right(),scale_)+1,px(b.bottom(),scale_)+1};
+    const auto pad=viewport_.level?px(11,scale_):1;
+    return {px(b.x,scale_)-1,px(b.y,scale_)-1,px(b.right(),scale_)+pad,px(b.bottom(),scale_)+pad};
 }
 
 void Window::redraw_list() {
@@ -313,8 +314,11 @@ void Window::open(std::wstring path, bool reload) {
     session_->cancel();
     auto previous=reload?frame_.view:nullptr;
     range_anchor_.reset();
+    undo_marks_.reset();
+    restore_map_=false;
     pending_result_=ResultAction::none;
     if (!reload) {
+        reset_map_view();
         map_mode_=MapMode::replace;
         position_ = 0;
         history_.clear();
@@ -405,6 +409,7 @@ void Window::accept() {
     const bool body_only = old && next->view && old->root == next->view->root &&
                            frame_.scanning == next->scanning && frame_.cancelled == next->cancelled;
     frame_ = std::move(*next);
+    if (replaced || frame_.reconciled || (old && !frame_.view)) undo_marks_.reset();
     if (!frame_.scanning) KillTimer(hwnd_, refresh_timer);
     if (const auto* v = view()) {
         root_ = v->root;
@@ -423,6 +428,15 @@ void Window::accept() {
             }
             query_.location = v->location;
             if (position_ < history_.size()) history_[position_].query.location = v->location;
+        }
+        if (old && (old->location!=v->location || old->query.others_limit!=v->query.others_limit ||
+                    (v->query.others_limit && (old->query.sort!=v->query.sort || old->query.filter!=v->query.filter)))) {
+            reset_map_view();
+        }
+        if (restore_map_ && position_<history_.size() && results_current()) {
+            viewport_=history_[position_].viewport;
+            member_anchor_=history_[position_].member;
+            restore_map_=false;
         }
         if (old && old->location != v->location) {
             scroll_ = 0;
@@ -457,6 +471,7 @@ void Window::accept() {
             const auto i = v->find_row(reveal_);
             if (i != v->row_count()) {
                 focus_ = v->row_at(i);
+                if (v->query.others_limit) member_anchor_=i;
                 scroll_ = (std::max)(0.f, static_cast<float>(i) * item_height_ - 2*item_height_);
             }
             reveal_.clear();
@@ -495,6 +510,7 @@ void Window::accept() {
 void Window::request() {
     cancel_map_drag();
     hide_tip();
+    restore_map_=false;
     range_anchor_.reset();
     pending_result_=ResultAction::none;
     // Keep the old rows still while the worker is preparing their replacements.
@@ -509,7 +525,7 @@ void Window::navigate(std::wstring path, std::wstring reveal, std::size_t others
     if (!view() || path.empty()) return;
     if (path != query_.location || query_.others_limit != others_limit ||
         (!reveal.empty() && (query_.ranking || !query_.filter.empty()))) {
-        history_[position_] = {query_, scroll_/item_height_, filter_origin_};
+        history_[position_] = {query_,scroll_/item_height_,filter_origin_,viewport_,member_anchor_};
         if (position_+1 < history_.size()) history_.resize(position_+1);
         history_.emplace_back();
         position_ = history_.size()-1;
@@ -537,7 +553,7 @@ void Window::navigate(std::wstring path, std::wstring reveal, std::size_t others
 
 void Window::move_history(int delta) {
     if (!view() || (delta < 0 && !position_) || (delta > 0 && position_+1 >= history_.size())) return;
-    history_[position_] = {query_, scroll_/item_height_, filter_origin_};
+    history_[position_] = {query_,scroll_/item_height_,filter_origin_,viewport_,member_anchor_};
     if (delta < 0) --position_; else ++position_;
     query_ = history_[position_].query;
     filter_origin_=history_[position_].unfiltered;
@@ -546,6 +562,7 @@ void Window::move_history(int delta) {
     focus_.reset();
     request();
     restore_scroll_ = history_[position_].first_row;
+    restore_map_=true;
 }
 
 void Window::up() {
@@ -560,6 +577,7 @@ void Window::up() {
 LRESULT CALLBACK Window::edit_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
     auto* self = reinterpret_cast<Window*>(data);
     const bool address=hwnd==self->address_;
+    if (message==WM_MOUSEWHEEL) return SendMessageW(self->hwnd_,message,wp,lp);
     if (message==WM_KEYDOWN && GetKeyState(VK_CONTROL)<0) {
         if (wp=='L') { self->begin_address(); return 0; }
         if (wp=='O') { self->choose(); return 0; }
@@ -750,8 +768,12 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         if (auto notice = clipboard_.finish(hwnd_); !notice.empty()) toast(std::move(notice),Icon::copy,true);
         return 0;
     case WM_MOUSEMOVE:
-        if (map_drag_) {
+        if (pan_) {
+            move_pan(x,y);
+        } else if (map_drag_) {
             move_map_drag(x,y,wp);
+        } else if (down_ && press_.part==Part::member_track) {
+            seek_members(x);
         } else if (down_ && press_.part==Part::page_track) {
             seek_page(x);
         } else if (resizing_list_) {
@@ -774,19 +796,43 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETCURSOR:
         if (LOWORD(lp)==HTCLIENT) {
             const auto hand=hover_.part!=Part::empty && hover_.part!=Part::scroll && hover_.part!=Part::manifest_row;
-            SetCursor(LoadCursorW(nullptr,resizing_list_ || hover_.part==Part::divider?IDC_SIZEWE:
+            const bool map=hover_.part==Part::map_area || hover_.part==Part::tile ||
+                           hover_.part==Part::tile_mark || hover_.part==Part::group_entry;
+            const auto grip=pan_?pan_->grip:hover_.part;
+            SetCursor(LoadCursorW(nullptr,grip==Part::map_horizontal?IDC_SIZEWE:
+                grip==Part::map_vertical?IDC_SIZENS:pan_ || (hand_mode_ && map)?IDC_SIZEALL:
+                resizing_list_ || hover_.part==Part::divider?IDC_SIZEWE:
                 (map_drag_ && map_drag_->active) || hover_.part==Part::map_area?IDC_CROSS:hand?IDC_HAND:IDC_ARROW));
             return TRUE;
         }
         break;
+    case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK:
+        start_pan(x,y,true);
+        return 0;
+    case WM_MBUTTONUP:
+        if (pan_ && pan_->middle) {
+            move_pan(x,y);
+            end_pan(false);
+            if (awaiting_) accept();
+        }
+        return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
+        if (pan_) return 0;
         hide_tip();
         SetFocus(hwnd_);
+        if (hand_mode_ && !modal() && map_box_.contains(x,y)) {
+            start_pan(x,y,false);
+            return 0;
+        }
         // Aggregate tiles navigate on the first click. The new map may already be under the cursor.
         const bool normal=map_mode_==MapMode::replace && !(wp&(MK_CONTROL|MK_SHIFT));
         if (msg==WM_LBUTTONDBLCLK && ((normal && press_.part==Part::group_entry) ||
             (press_.part==Part::tile && press_.row.path.empty()))) return 0;
         press_=hit(x,y);
+        if (press_.part==Part::map_horizontal || press_.part==Part::map_vertical) {
+            start_pan(x,y,false,press_.part);
+            return 0;
+        }
         if (entering_path_ && press_.part!=Part::address && press_.part!=Part::submit_address &&
             press_.part!=Part::cancel_address) end_address();
         if (press_.part==Part::empty) {
@@ -810,6 +856,8 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         if (press_.part==Part::tile || press_.part==Part::tile_mark ||
             press_.part==Part::group_entry || press_.part==Part::map_area) {
             map_drag_=MapDrag{x,y,drag_mode(wp)};
+        } else if (press_.part==Part::member_track) {
+            seek_members(x);
         } else if (press_.part==Part::page_track) {
             seek_page(x);
         } else if (press_.part==Part::divider) {
@@ -824,9 +872,18 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONUP:
+        if (pan_) {
+            if (!pan_->middle) {
+                move_pan(x,y);
+                end_pan(false);
+                if (awaiting_) accept();
+            }
+            return 0;
+        }
         if (down_) {
             const auto clicked = press_;
             if (map_drag_) move_map_drag(x,y,wp);
+            if (press_.part==Part::member_track) seek_members(x);
             const bool boxed=map_drag_ && map_drag_->active;
             const bool invoke=!boxed && !dragging_ && !resizing_list_ && clicked.same(hit(x,y));
             if (boxed) finish_map_drag();
@@ -844,18 +901,22 @@ LRESULT Window::message(UINT msg, WPARAM wp, LPARAM lp) {
         down_=dragging_=resizing_list_=false; return 0;
     case WM_MOUSEWHEEL:
         hide_tip();
-        if (map_drag_) return 0;
+        if (map_drag_ || pan_) return 0;
         if (modal()) {
             page_wheel_+=GET_WHEEL_DELTA_WPARAM(wp);
             const auto steps=page_wheel_/WHEEL_DELTA;
             page_wheel_%=WHEEL_DELTA;
             if (steps) turn_page(-steps);
         }
-        else if (view()) scroll(scroll_ - GET_WHEEL_DELTA_WPARAM(wp)/120.f * item_height_ * 3);
+        else if (view()) {
+            POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd_,&pt);
+            map_wheel(pt.x/scale_,pt.y/scale_,GET_WHEEL_DELTA_WPARAM(wp),GET_KEYSTATE_WPARAM(wp));
+        }
         return 0;
     case WM_XBUTTONUP: if (!modal()) move_history(GET_XBUTTON_WPARAM(wp)==XBUTTON1 ? -1:1); return TRUE;
     case WM_CONTEXTMENU: {
-        if (map_drag_) { cancel_map_drag(); return 0; }
+        if (map_drag_ || pan_) { cancel_map_drag(); return 0; }
         POINT screen{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
         context(screen);
         return 0;

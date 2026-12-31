@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cwctype>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -49,6 +50,20 @@ Index checked_index(std::size_t n) {
     if (n >= none) throw std::length_error("Index capacity exceeded");
     return static_cast<Index>(n);
 }
+
+// Keep small buffers on the standard vector growth path. After eight
+// pages, limit unused space in long-lived snapshots without allocating a
+// second full-size array to compact the result after enumeration.
+template<class T>
+void reserve_scan_space(std::vector<T>& buffer, std::size_t required) {
+    constexpr std::size_t page = 4096;
+    const auto capacity = buffer.capacity();
+    if (required <= capacity || capacity < 8 * page / sizeof(T)) return;
+    const auto target = (std::max)(required, capacity + capacity / 4);
+    const auto bytes = target * sizeof(T);
+    const auto rounded = (bytes + page - 1) / page * page;
+    buffer.reserve((std::min<std::size_t>)(rounded / sizeof(T), none));
+}
 } // namespace
 
 std::wstring absolute_path(std::wstring_view input) {
@@ -75,11 +90,14 @@ std::wstring absolute_path(std::wstring_view input) {
 }
 
 namespace {
-void add(std::uint64_t& total, std::uint64_t value) {
-    if (value == unknown) return;
+void add_known(std::uint64_t& total, std::uint64_t value) {
     if (value > std::numeric_limits<std::uint64_t>::max() - total)
         throw std::overflow_error("Byte total exceeds 64 bits");
     total += value;
+}
+
+void add(std::uint64_t& total, std::uint64_t value) {
+    if (value != unknown) add_known(total, value);
 }
 
 void add(Bytes& value, std::uint64_t logical, std::uint64_t allocated) {
@@ -168,6 +186,7 @@ bool Builder::stopped() const {
 
 Index Builder::directory(Index parent, std::wstring_view name, FileId id) {
     const auto i = checked_index(result.directories.size());
+    reserve_scan_space(result.directories, result.directories.size() + 1);
     result.directories.push_back({std::wstring(name), parent, result.directories[parent].depth + 1, {}, id});
     if (streaming_) {
         for (auto dir = parent; dir != none; dir = result.directories[dir].parent)
@@ -204,7 +223,12 @@ std::size_t Builder::find_slot(FileId id) const {
 }
 
 void Builder::grow() {
-    const auto required = std::bit_ceil(((result.files.size() + 1) * 10 + 6) / 7);
+    // A validated layout already knows the object budget. Avoid rebuilding
+    // the same index at every power of two while importing its blocks.
+    const auto count = result.backend == Backend::volume && slots_.empty()
+        ? (std::max)(result.files.capacity(), result.files.size() + 1)
+        : result.files.size() + 1;
+    const auto required = std::bit_ceil((count * 10 + 6) / 7);
     slots_.assign(slots_.empty() ? (std::max)(std::size_t{1024}, required) : slots_.size() * 2, none);
     for (Index i = 0; i < result.files.size(); ++i) {
         const auto id = result.files[i].id;
@@ -281,6 +305,27 @@ Index Builder::ancestor(Index a, Index b) const {
     return a;
 }
 
+Index Builder::store_name(std::wstring_view name, Index entry) {
+    // Repeated package trees often use the very same file names. A hash
+    // collision only evicts one candidate; equality is always exact UTF-16.
+    if (share_names_ && entry >= 2048) {
+        constexpr std::size_t slots = 1u << 17;
+        if (recent_names_.empty()) recent_names_.assign(slots, none);
+        auto& candidate = recent_names_[std::hash<std::wstring_view>{}(name) & (slots - 1)];
+        if (candidate != none && result.entry_name(candidate) == name) {
+            result.reused_name_bytes += name.size() * sizeof(wchar_t);
+            return result.entries[candidate].offset;
+        }
+        candidate = entry;
+    }
+    if (result.names.size() + name.size() >= none)
+        throw std::length_error("Name pool exceeds 32-bit offsets");
+    const auto offset = checked_index(result.names.size());
+    reserve_scan_space(result.names, result.names.size() + name.size());
+    result.names.insert(result.names.end(), name.begin(), name.end());
+    return offset;
+}
+
 void Builder::file(Index parent, std::wstring_view name, Meta meta, bool recheck) {
     if (meta.reparse) { skip(parent); return; }
     if (reuse_file && !parent && !meta.error && reuse_file(name, meta)) return;
@@ -288,28 +333,53 @@ void Builder::file(Index parent, std::wstring_view name, Meta meta, bool recheck
     if (result.first_file_ms < 0 && meta.logical != unknown) result.first_file_ms = elapsed();
     const auto path_index = checked_index(result.entries.size());
     if (path_index == grow_at_) reserve_replacement();
-    if (result.names.size() + name.size() >= none)
-        throw std::length_error("Name pool exceeds 32-bit offsets");
-    const auto offset = checked_index(result.names.size());
-    result.names.insert(result.names.end(), name.begin(), name.end());
+    const auto offset = store_name(name, path_index);
+    reserve_scan_space(result.entries, result.entries.size() + 1);
     if ((result.files.size() + 1) * 10 > slots_.size() * 7) grow();
     const bool has_id = valid(meta.id);
     const auto slot = has_id ? find_slot(meta.id) : 0;
     Index object = has_id ? slots_[slot] : none;
-    File previous;
     if (object == none) {
         object = checked_index(result.files.size());
+        reserve_scan_space(result.files, result.files.size() + 1);
         result.files.push_back({meta.id, meta.logical, meta.allocated, path_index, parent});
         if (has_id) slots_[slot] = object;
-        else if (!streaming_) ++result.directories[parent].usage.unknown_ids;
-    } else {
-        auto& existing = result.files[object];
-        if (streaming_) previous = existing;
-        existing.charged_to = ancestor(existing.charged_to, parent);
-        if (recheck) recheck_link(existing, parent, name, meta);
+        result.entries.push_back({object, parent, offset, checked_index(name.size())});
+        if (streaming_) {
+            if (pending_.parent != parent) {
+                flush_files();
+                pending_.parent = parent;
+            }
+            ++pending_.count;
+            pending_.unknown_ids += !has_id;
+            pending_.unknown_sizes += meta.logical == unknown || meta.allocated == unknown;
+            add(pending_.bytes, meta.logical, meta.allocated);
+        } else if (!has_id) ++result.directories[parent].usage.unknown_ids;
+        return;
     }
+    auto& existing = result.files[object];
+    const auto previous = existing;
+    if (streaming_) flush_files();
+    existing.charged_to = ancestor(existing.charged_to, parent);
+    if (recheck) recheck_link(existing, parent, name, meta);
     result.entries.push_back({object, parent, offset, checked_index(name.size())});
-    if (streaming_) stream_file(object, parent, previous);
+    if (streaming_) stream_alias(object, parent, previous);
+}
+
+void Builder::flush_files() {
+    auto& dirs = result.directories;
+    for (auto dir = pending_.parent; dir != none; dir = dirs[dir].parent) {
+        auto& u = dirs[dir].usage;
+        u.paths += pending_.count;
+        u.files += pending_.count;
+        u.unknown_ids += pending_.unknown_ids;
+        u.unknown_sizes += pending_.unknown_sizes;
+        add_known(u.by_path.logical, pending_.bytes.logical);
+        add_known(u.by_path.allocated, pending_.bytes.allocated);
+        add_known(u.unique.logical, pending_.bytes.logical);
+        add_known(u.unique.allocated, pending_.bytes.allocated);
+    }
+    pending_ = {};
 }
 
 void Builder::recheck_link(File& existing, Index parent, std::wstring_view name, const Meta& observed) {
@@ -336,7 +406,7 @@ Index& Builder::next_link(Index entry) {
     return (*storage)[entry % link_page_size];
 }
 
-void Builder::stream_file(Index object, Index parent, const File& previous) {
+void Builder::stream_alias(Index object, Index parent, const File& previous) {
     auto& file = result.files[object];
     auto& dirs = result.directories;
     const auto each_ancestor = [&](Index dir, auto update) {
@@ -347,43 +417,38 @@ void Builder::stream_file(Index object, Index parent, const File& previous) {
         if (old.allocated != unknown) total.allocated -= old.allocated;
     };
     const bool unknown_size = file.logical == unknown || file.allocated == unknown;
-    const bool shared = previous.first_entry != none;
     const bool resized = previous.logical != file.logical || previous.allocated != file.allocated;
     const bool recharged = resized || previous.charged_to != file.charged_to;
-    if (shared) {
-        auto& next = next_link(previous.first_entry);
-        const bool first_alias = next == none;
-        if (first_alias) ++result.shared_files;
-        else if (recharged)
-            remove_bytes(dirs[previous.charged_to].usage.shared_here, previous);
-        if (recharged) each_ancestor(previous.charged_to, [&](Usage& u) {
-            --u.files;
-            u.unknown_sizes -= previous.logical == unknown || previous.allocated == unknown;
-            remove_bytes(u.unique, previous);
-        });
-        if (resized) {
-            for (auto i = previous.first_entry; i != none; i = next_link(i))
-                each_ancestor(result.entries[i].parent, [&](Usage& u) { remove_bytes(u.by_path, previous); });
-            for (auto i = previous.first_entry; i != none; i = next_link(i))
-                each_ancestor(result.entries[i].parent, [&](Usage& u) { add(u.by_path, file.logical, file.allocated); });
-        }
-        if (first_alias || recharged)
-            add(dirs[file.charged_to].usage.shared_here, file.logical, file.allocated);
-        const auto entry = checked_index(result.entries.size() - 1);
-        if (earlier_path(result, entry, file.first_entry)) {
-            next_link(entry) = file.first_entry;
-            file.first_entry = entry;
-        } else {
-            next_link(entry) = next;
-            next = entry;
-        }
+    auto& next = next_link(previous.first_entry);
+    const bool first_alias = next == none;
+    if (first_alias) ++result.shared_files;
+    else if (recharged) remove_bytes(dirs[previous.charged_to].usage.shared_here, previous);
+    if (recharged) each_ancestor(previous.charged_to, [&](Usage& u) {
+        --u.files;
+        u.unknown_sizes -= previous.logical == unknown || previous.allocated == unknown;
+        remove_bytes(u.unique, previous);
+    });
+    if (resized) {
+        for (auto i = previous.first_entry; i != none; i = next_link(i))
+            each_ancestor(result.entries[i].parent, [&](Usage& u) { remove_bytes(u.by_path, previous); });
+        for (auto i = previous.first_entry; i != none; i = next_link(i))
+            each_ancestor(result.entries[i].parent, [&](Usage& u) { add(u.by_path, file.logical, file.allocated); });
+    }
+    if (first_alias || recharged)
+        add(dirs[file.charged_to].usage.shared_here, file.logical, file.allocated);
+    const auto entry = checked_index(result.entries.size() - 1);
+    if (earlier_path(result, entry, file.first_entry)) {
+        next_link(entry) = file.first_entry;
+        file.first_entry = entry;
+    } else {
+        next_link(entry) = next;
+        next = entry;
     }
     each_ancestor(parent, [&](Usage& u) {
         ++u.paths;
-        u.unknown_ids += !valid(file.id);
         add(u.by_path, file.logical, file.allocated);
     });
-    if (!shared || recharged) each_ancestor(file.charged_to, [&](Usage& u) {
+    if (recharged) each_ancestor(file.charged_to, [&](Usage& u) {
         ++u.files;
         u.unknown_sizes += unknown_size;
         add(u.unique, file.logical, file.allocated);
@@ -395,6 +460,7 @@ void Builder::publish() {
     const auto now = Clock::now();
     if (last_progress_ != Clock::time_point{} && now - last_progress_ < std::chrono::milliseconds(100))
         return;
+    flush_files();
     result.elapsed_ms = elapsed();
     result.enumerate_ms = result.elapsed_ms;
     options.progress(result);
@@ -425,7 +491,7 @@ void Builder::rank(const std::vector<bool>* shared) {
             ++u.files;
             if (f.logical == unknown || f.allocated == unknown) ++u.unknown_sizes;
             add(u.unique, f.logical, f.allocated);
-            if ((*shared)[i]) {
+            if (shared && (*shared)[i]) {
                 ++result.shared_files;
                 add(u.shared_here, f.logical, f.allocated);
             }
@@ -441,6 +507,76 @@ void Builder::rank(const std::vector<bool>* shared) {
     }
     std::sort_heap(top.begin(), top.end(), better);
 }
+
+namespace {
+// A full-drive scan may store a name just once for many entries. During
+// refresh its first owner may disappear. Mark live UTF-16 ranges, then
+// compact in physical order so that no move destroys another live name.
+// One 64-bit mask plus a 32-bit prefix serves 64 UTF-16 units. Ordinary
+// sequential pools and updates that retain every name need no such map.
+class RetainedNames {
+    std::vector<std::uint64_t> live_;
+    std::vector<Index> before_;
+    static constexpr auto full = ~std::uint64_t{0};
+    static constexpr auto low(unsigned n) { return full >> (64 - n); }
+public:
+    template<class Keep>
+    std::size_t select(const Snapshot& base, std::size_t retained, Keep keep) {
+        if (retained == base.entries.size()) return base.names.size();
+        live_.resize((base.names.size() + 63) / 64);
+        for (Index i = 0; i < base.entries.size(); ++i) {
+            if (!keep(i)) continue;
+            const auto& entry = base.entries[i];
+            auto pos = entry.offset;
+            for (auto left = entry.length; left;) {
+                const auto bit = pos % 64;
+                const auto length = (std::min)(left, 64u - bit);
+                live_[pos / 64] |= low(length) << bit;
+                pos += length;
+                left -= length;
+            }
+        }
+        Index count = 0;
+        before_.reserve(live_.size());
+        for (const auto bits : live_) {
+            before_.push_back(count);
+            count += std::popcount(bits);
+        }
+        return count;
+    }
+
+    Index offset(Index old) const noexcept {
+        if (live_.empty()) return old;
+        const auto lower = (std::uint64_t{1} << (old % 64)) - 1;
+        return before_[old / 64] + std::popcount(live_[old / 64] & lower);
+    }
+
+    void copy(wchar_t* dst, const wchar_t* src, std::size_t units) const noexcept {
+        if (live_.empty()) {
+            if (dst != src && units) std::memcpy(dst, src, units * sizeof(wchar_t));
+            return;
+        }
+        for (std::size_t i = 0; i < live_.size(); ++i) {
+            auto bits = live_[i];
+            if (bits == full) {
+                const auto start = i;
+                while (i + 1 < live_.size() && live_[i + 1] == full) ++i;
+                if (dst + before_[start] != src + start * 64)
+                    std::memmove(dst + before_[start], src + start * 64, (i + 1 - start) * 64 * sizeof(wchar_t));
+                continue;
+            }
+            auto to = before_[i];
+            while (bits) {
+                const auto bit = std::countr_zero(bits);
+                const auto length = std::countr_one(bits >> bit);
+                std::memmove(dst + to, src + i * 64 + bit, length * sizeof(wchar_t));
+                to += length;
+                bits &= ~(low(length) << bit);
+            }
+        }
+    }
+};
+} // namespace
 
 bool Builder::finish_reusing(Snapshot& base, const std::vector<Index>& destinations,
                              const std::vector<CachedEntry>& status) {
@@ -483,10 +619,11 @@ bool Builder::finish_reusing(Snapshot& base, const std::vector<Index>& destinati
     // A new name can still point to a surviving object in an unrelated folder.
     reset_totals();
     std::size_t retained = 0, units = 0, cursor = 0;
+    bool ordered = true;
     for (Index i = 0; i < base.entries.size(); ++i) {
         if (!(i % 4096) && stopped()) return false;
         const auto& e = base.entries[i];
-        if (e.offset != cursor) return false;
+        if (e.offset != cursor) ordered = false;
         cursor += e.length;
         if (!keep(i)) continue;
         const auto& file = base.files[e.file];
@@ -502,9 +639,12 @@ bool Builder::finish_reusing(Snapshot& base, const std::vector<Index>& destinati
         units += e.length;
     }
     const auto count = checked_index(incoming + retained);
+    if (!retained || count < base.entries.size() / 2) return false;
+    RetainedNames names;
+    if (!ordered) units = names.select(base, retained, keep);
     const auto chars = checked_index(prefix + units);
     // A major purge should release capacity rather than hold empty arrays.
-    if (!retained || count < base.entries.size() / 2 || chars < base.names.size() / 2) return false;
+    if (chars < base.names.size() / 2) return false;
 
     struct ObjectRef { Index target = none, charge = none; };
     std::vector<ObjectRef> objects;
@@ -597,12 +737,14 @@ bool Builder::finish_reusing(Snapshot& base, const std::vector<Index>& destinati
     }
     const auto old_count = base.entries.size();
     std::size_t written = 0, offset = 0;
+    if (!ordered) names.copy(base.names.data(), base.names.data(), units);
     for (Index i = 0; i < old_count; ++i) {
         if (!keep(i)) continue;
         const auto e = base.entries[i];
         const auto parent = destinations[e.parent];
         const auto index = static_cast<Index>(incoming + written);
-        if (offset != e.offset && e.length)
+        if (!ordered) offset = names.offset(e.offset);
+        else if (offset != e.offset && e.length)
             std::memmove(base.names.data() + offset, base.names.data() + e.offset, e.length * sizeof(wchar_t));
         if (!linked) {
             auto& file = base.files[written];
@@ -646,21 +788,38 @@ void Builder::finish_cached(const Snapshot& base, const std::vector<Index>& dest
                             const std::vector<CachedEntry>& status) {
     // Old objects have already been deduplicated. Only a link into the freshly
     // read set can alias another object. Keep the hash table sized for that set.
-    std::size_t retained = 0, units = 0;
+    const auto keep = [&](Index i) {
+        return destinations[base.entries[i].parent] != none &&
+            (status.empty() || status[i] != CachedEntry::removed);
+    };
+    std::size_t retained = 0, units = 0, cursor = 0;
+    bool ordered = true;
     for (Index i = 0; i < base.entries.size(); ++i) {
         const auto& entry = base.entries[i];
-        if (destinations[entry.parent] == none || (!status.empty() && status[i] == CachedEntry::removed)) continue;
+        if (entry.offset != cursor) ordered = false;
+        cursor += entry.length;
+        if (!keep(i)) continue;
         ++retained;
         units += entry.length;
     }
     if (!retained) { finish(); return; }
     if (!result.files.empty() && slots_.empty()) grow();
+    RetainedNames names;
+    // With very few survivors copying individual names is cheaper than
+    // allocating a map for the entire old snapshot.
+    const bool pack = !ordered && (units >= base.names.size() / 8 || units + result.names.size() >= none);
+    if (pack) units = names.select(base, retained, keep);
     if (units + result.names.size() >= none)
         throw std::length_error("Name pool exceeds 32-bit offsets");
     checked_index(result.entries.size() + retained);
     result.entries.reserve(result.entries.size() + retained);
     result.files.reserve(result.files.size() + (std::min)(base.files.size(), retained));
-    result.names.reserve(result.names.size() + units);
+    const auto prefix = result.names.size();
+    result.names.reserve(prefix + units);
+    if (pack) {
+        result.names.resize(prefix + units);
+        names.copy(result.names.data() + prefix, base.names.data(), units);
+    }
     std::vector<Index> objects;
     // When a large branch was replaced, a few survivors should not require
     // an object-index array for the entire old snapshot. Use spare slots
@@ -696,37 +855,50 @@ void Builder::finish_cached(const Snapshot& base, const std::vector<Index>& dest
                 recheck_link(existing, parent, base.entry_name(i), {file.id, file.logical, file.allocated});
         }
         if (!objects.empty()) objects[entry.file] = object;
-        const auto offset = static_cast<Index>(result.names.size());
-        const auto name = base.entry_name(i);
-        result.names.insert(result.names.end(), name.begin(), name.end());
+        const auto offset = static_cast<Index>(pack ? prefix + names.offset(entry.offset) : result.names.size());
+        if (!pack) {
+            const auto name = base.entry_name(i);
+            result.names.insert(result.names.end(), name.begin(), name.end());
+        }
         result.entries.push_back({object, parent, offset, entry.length});
     }
     finish();
 }
 
 void Builder::finish(bool keep_index) {
+    if (streaming_) flush_files();
     result.enumerate_ms = elapsed();
+    std::vector<Index>().swap(recent_names_);
     if (!keep_index) std::vector<Index>().swap(slots_);
     if (streaming_) {
         link_pages_.clear();
-        if (!result.cancelled) rank<false>();
+        if (!result.cancelled && options.top) rank<false>();
         result.elapsed_ms = elapsed();
         return;
     }
     auto& dirs = result.directories;
-    std::vector<bool> shared(result.files.size());
-    for (Index i = 0; i < result.entries.size(); ++i) {
-        const auto& e = result.entries[i];
-        auto& f = result.files[e.file];
-        auto& u = dirs[e.parent].usage;
-        ++u.paths;
-        add(u.by_path, f.logical, f.allocated);
-        if (i != f.first_entry) {
-            shared[e.file] = true;
-            if (earlier_path(result, i, f.first_entry)) f.first_entry = i;
+    if (result.entries.size() == result.files.size()) {
+        // One name per object: both accounting modes are identical.
+        rank<true>();
+        for (auto& dir : dirs) {
+            dir.usage.paths = dir.usage.files;
+            dir.usage.by_path = dir.usage.unique;
         }
+    } else {
+        std::vector<bool> shared(result.files.size());
+        for (Index i = 0; i < result.entries.size(); ++i) {
+            const auto& e = result.entries[i];
+            auto& f = result.files[e.file];
+            auto& u = dirs[e.parent].usage;
+            ++u.paths;
+            add(u.by_path, f.logical, f.allocated);
+            if (i != f.first_entry) {
+                shared[e.file] = true;
+                if (earlier_path(result, i, f.first_entry)) f.first_entry = i;
+            }
+        }
+        rank<true>(&shared);
     }
-    rank<true>(&shared);
     for (auto i = dirs.size(); i-- > 1;) roll_up(dirs[dirs[i].parent].usage, dirs[i].usage);
     result.elapsed_ms = elapsed();
 }

@@ -1,5 +1,6 @@
 #include "view_model.hpp"
 #include "direct_rows.hpp"
+#include "../internal.hpp"
 #include "../listing.hpp"
 
 #ifndef NOMINMAX
@@ -226,11 +227,6 @@ struct Listing {
     }
 };
 
-struct MapRow {
-    Row row;
-    Index directory = none;
-};
-
 bool higher(const Candidate& left, const Candidate& right) {
     if (left.score != right.score) return left.score > right.score;
     if (left.kind != right.kind) return left.kind < right.kind;
@@ -346,13 +342,6 @@ std::optional<Candidate> retain(std::vector<Candidate>& items, Candidate candida
     return displaced;
 }
 
-std::wstring append_path(std::wstring_view parent, std::wstring_view name) {
-    std::wstring path(parent);
-    if (!path.empty() && path.back() != L'\\') path += L'\\';
-    path += name;
-    return path;
-}
-
 Row folder_row(const Snapshot& data, Index index, std::wstring path) {
     const auto& dir = data.directories[index];
     const auto& usage = dir.usage;
@@ -372,7 +361,7 @@ Row file_row(const Snapshot& data, Index index, std::wstring_view parent) {
     const auto& entry = data.entries[index];
     const auto& file = data.files[entry.file];
     const auto name = data.entry_name(index);
-    return {Kind::file, std::wstring(name), append_path(parent, name), {file.logical, file.allocated},
+    return {Kind::file, std::wstring(name), detail::join(parent, name), {file.logical, file.allocated},
         1, 0, 0, index != file.first_entry || entry.parent != file.charged_to,
         file.id, data.volume_serial, {}, 0, 0};
 }
@@ -448,7 +437,7 @@ Row View::row_at(std::size_t i) const {
     const auto& item = pool.items.at(i);
     Row row;
     row.name = pool.name(i);
-    row.path = append_path(location, row.name);
+    row.path = detail::join(location, row.name);
     row.id = item.id;
     row.volume_serial = pool.volume;
     row.size = item.size;
@@ -497,22 +486,42 @@ struct Projector::State {
     SortBy tile_sort = SortBy::allocated;
     std::shared_ptr<const std::vector<Tile>> static_tiles;
 
+    bool linked(Index object) const {
+        return !shared.empty() && shared[object];
+    }
+
     bool ingest(const Snapshot& data, bool final, const Obsolescence& stop) {
         if (links->matches(data)) return true;
-        if (final && links->next_entry.empty()) links->next_entry.reserve(data.entries.size());
+        if (final) {
+            // A scope/filter change can leave empty vectors with sizeable
+            // capacity. Drop all progress-only ranking storage before growing
+            // the final index, including on a superseded final query.
+            std::vector<Index>().swap(names_in_scope);
+            std::vector<bool>().swap(in_scope);
+            links->next_entry.reserve(data.entries.size());
+            links->first_child.reserve(data.directories.size());
+            links->next_child.reserve(data.directories.size());
+            links->first_entry.reserve(data.directories.size());
+        }
         for (std::size_t i = links->first_child.size(); i < data.directories.size(); ++i) {
             if (stop.periodically(i)) return false;
             links->add_directory(data.directories[i].parent);
-            shared_count.push_back(0);
         }
 
         links->first_entry.resize(data.directories.size(), none);
-        seen.resize(data.files.size());
-        shared.resize(data.files.size());
+        const bool aliases = data.shared_files != 0;
+        if (aliases) {
+            // Before the first alias the append-only scan has exactly one
+            // object per indexed entry. Its canonical name can change later.
+            if (seen.empty()) seen.resize(links->next_entry.size(), true);
+            seen.resize(data.files.size());
+            shared.resize(data.files.size());
+        }
         for (std::size_t i = links->next_entry.size(); i < data.entries.size(); ++i) {
             if (stop.periodically(i)) return false;
             const auto& entry = data.entries[i];
             links->add_entry(entry.parent);
+            if (!aliases) continue;
             // The canonical name can change when the scanner discovers a
             // lexicographically earlier link. Count observed names instead.
             if (seen[entry.file] && !shared[entry.file]) {
@@ -523,8 +532,8 @@ struct Projector::State {
         }
         // Charge can move to a higher ancestor as new names arrive. Keep a
         // compact list during enumeration and count each final object once.
-        if (data.shared_files) {
-            std::fill(shared_count.begin(), shared_count.end(), 0);
+        if (aliases) {
+            shared_count.assign(data.directories.size(), 0);
             if (final) {
                 for (Index i = 0; i < data.files.size(); ++i) {
                     if (stop.periodically(i)) return false;
@@ -593,6 +602,10 @@ struct Projector::State {
 
     void rank_progress(const Snapshot& data, Index directory, SortBy sort) {
         bool rebuild = ranking_directory != directory || ranking_sort != sort;
+        const bool aliases = data.shared_files != 0;
+        // Only names that compete with another link need a per-file choice.
+        // If the first link arrives later, rebuild that choice from the start.
+        if (aliases && names_in_scope.empty() && ranked_entries) rebuild = true;
         if (rebuild) {
             ranking_directory = directory;
             ranking_sort = sort;
@@ -605,6 +618,19 @@ struct Projector::State {
                 in_scope.push_back(i == directory ||
                     (i != 0 && in_scope[data.directories[i].parent]));
             }
+        }
+        if (!aliases) {
+            if (rebuild) {
+                ranked.clear();
+                ranked_matches = 0;
+            }
+            for (auto i = ranked_entries; i < data.entries.size(); ++i) {
+                const auto index = static_cast<Index>(i);
+                if (directory && !in_scope[data.entries[i].parent]) continue;
+                if (filter.names.empty() || filter.name_matches(data.entry_name(index))) consider(data, index);
+            }
+            ranked_entries = data.entries.size();
+            return;
         }
         names_in_scope.resize(data.files.size(), none);
         for (std::size_t i = ranked_entries; i < data.entries.size(); ++i) {
@@ -652,7 +678,7 @@ struct Projector::State {
                     for (auto e = links->first_entry[dir]; e != none; e = links->next_entry[e]) {
                         if (stop.periodically(visited++)) return false;
                         scoped_entries.push_back(e);
-                        aliases |= shared[data.entries[e].file];
+                        aliases |= linked(data.entries[e].file);
                     }
                     if (links->first_child[dir] != none) {
                         dir = links->first_child[dir];
@@ -675,12 +701,18 @@ struct Projector::State {
             static_scope = directory;
         }
 
+        // A completed, alias-free scan cannot revise the sizes of the
+        // previously ranked prefix. Keep a private heap until cancellation
+        // checks pass, so switching the query never publishes a partial top.
+        const bool resume = !static_ranked && ranked_entries && !narrow && !data.shared_files &&
+            ranking_directory == directory && ranking_sort == sort;
         std::vector<Candidate> best;
         best.reserve(ranking_limit);
+        if (resume) best.assign(ranked.begin(), ranked.end());
         std::vector<bool> matched_links;
-        std::size_t matches = 0;
+        std::size_t matches = resume ? ranked_matches : 0;
         const auto length = narrow ? scoped_entries.size() : data.entries.size();
-        for (std::size_t i = 0; i < length; ++i) {
+        for (std::size_t i = resume ? ranked_entries : 0; i < length; ++i) {
             if (stop.periodically(i)) return false;
             const auto index = narrow ? scoped_entries[i] : static_cast<Index>(i);
             const auto& entry = data.entries[index];
@@ -688,10 +720,10 @@ struct Projector::State {
             const auto& file = data.files[entry.file];
             const auto value = sort == SortBy::logical ? file.logical : file.allocated;
             if (value == unknown || !filter.size_matches(value)) continue;
-            const bool linked = shared[entry.file];
-            if (linked && !matched_links.empty() && matched_links[entry.file]) continue;
+            const bool alias = linked(entry.file);
+            if (alias && !matched_links.empty() && matched_links[entry.file]) continue;
             if (!filter.names.empty() && !filter.name_matches(data.entry_name(index))) continue;
-            if (linked) {
+            if (alias) {
                 if (matched_links.empty()) matched_links.resize(data.files.size());
                 matched_links[entry.file] = true;
             }
@@ -710,7 +742,7 @@ struct Projector::State {
     Row materialize(const Snapshot& data, Candidate candidate, std::wstring_view parent) const {
         if (candidate.kind == Kind::file) return file_row(data, candidate.index, parent);
         const auto& name = data.directories[candidate.index].name;
-        return folder_row(data, candidate.index, append_path(parent, name));
+        return folder_row(data, candidate.index, detail::join(parent, name));
     }
 
     bool direct_rows(const Snapshot& data, View& view, const Obsolescence& stop) const {
@@ -851,11 +883,14 @@ struct Projector::State {
         return !stop.now();
     }
 
-    std::vector<MapRow> tile_rows(const Snapshot& data, Index directory,
+    std::vector<Tile> tile_rows(const Snapshot& data, Index directory,
         std::wstring_view path, SortBy sort, std::size_t limit,
-        const Obsolescence& stop, Listing* listing = nullptr) const {
+        const Obsolescence& stop, std::uint64_t scope_size, unsigned depth, Listing* listing = nullptr) const {
         std::vector<Candidate> items;
-        items.reserve((std::min)(limit,std::size_t{64}));
+        const auto& scope = data.directories[directory].usage;
+        if (limit != all_map_members)
+            items.reserve((std::min<std::size_t>)(limit,scope.paths+scope.folders));
+        bool heap = false;
         Row others;
         others.kind = Kind::others;
         others.name = L"其他项目";
@@ -884,7 +919,16 @@ struct Projector::State {
         const auto add = [&](Candidate candidate) {
             if (!candidate.score) return;
             if (limit==all_map_members) group(candidate);
-            else if (const auto remainder = retain(items, candidate, limit, order)) group(*remainder);
+            else if (items.size() < limit) items.push_back(candidate);
+            else {
+                // Only a truncated layer needs a heap. Most fit completely
+                // and can go straight to the final display sort.
+                if (!heap) {
+                    std::make_heap(items.begin(), items.end(), order);
+                    heap = true;
+                }
+                if (const auto remainder = retain(items, candidate, limit, order)) group(*remainder);
+            }
         };
         std::size_t visited = 0;
         for (auto child = links->first_child[directory]; child != none; child = links->next_child[child]) {
@@ -895,24 +939,32 @@ struct Projector::State {
         for (auto index = links->first_entry[directory]; index != none; index = links->next_entry[index]) {
             if (stop.periodically(visited++)) return {};
             const auto object = data.entries[index].file;
-            if (shared[object]) continue;
+            if (linked(object)) continue;
             const auto size = file_bytes(data.files[object]);
             add({Kind::file, index, selected(size, sort)});
         }
 
         if (listing) return {};
         std::sort(items.begin(), items.end(), order);
-        std::vector<MapRow> rows;
-        rows.reserve(items.size() + 2);
-        for (const auto candidate : items) {
-            rows.push_back({materialize(data, candidate, path),
-                candidate.kind == Kind::folder ? candidate.index : none});
-        }
-        const auto shared_bytes = data.directories[directory].usage.shared_here;
+        const auto shared_bytes = scope.shared_here;
         const auto shared_score = selected(shared_bytes, sort);
+        const bool have_others = selected(others.size, sort) != 0;
+        std::vector<Tile> rows;
+        rows.reserve(items.size() + (shared_score != 0) + have_others);
+        for (const auto candidate : items) {
+            if (stop.canceled) return {};
+            auto& tile = rows.emplace_back(Tile{materialize(data, candidate, path),{}});
+            if (depth < 2 && candidate.kind == Kind::folder && scope_size) {
+                const auto share = static_cast<double>(selected(tile.item.size,sort)) / scope_size;
+                const auto allowance = static_cast<std::size_t>(share * map_candidate_budget);
+                if (allowance >= 5)
+                    tile.children = tile_rows(data,candidate.index,tile.item.path,sort,
+                        allowance,stop,scope_size,depth+1);
+            }
+        }
         if (shared_score) {
-            const auto point = std::find_if(rows.begin(), rows.end(), [&](const MapRow& row) {
-                return selected(row.row.size, sort) < shared_score;
+            const auto point = std::find_if(rows.begin(), rows.end(), [&](const Tile& row) {
+                return selected(row.item.size, sort) < shared_score;
             });
             Row shared_row;
             shared_row.kind = Kind::shared;
@@ -920,12 +972,12 @@ struct Projector::State {
             shared_row.size = shared_bytes;
             shared_row.files = shared_count[directory];
             shared_row.aggregate_parent = path;
-            rows.insert(point, MapRow{std::move(shared_row)});
+            rows.insert(point, Tile{std::move(shared_row),{}});
         }
-        if (selected(others.size, sort)) {
+        if (have_others) {
             others.aggregate_parent = path;
             others.others_limit = limit;
-            rows.push_back({std::move(others)});
+            rows.push_back({std::move(others),{}});
         }
         return rows;
     }
@@ -959,11 +1011,6 @@ View Projector::project(const Snapshot& data, const Query& requested, bool final
     if (data.directories.empty()) return view;
 
     if (!state_->ingest(data, final, stop)) return {};
-    if (final && !state_->names_in_scope.empty()) {
-        // The completed scan no longer needs the progress-only file-to-entry array.
-        std::vector<Index>().swap(state_->names_in_scope);
-        state_->in_scope.clear();
-    }
     const bool filter_changed = state_->filter_text != query.filter;
     if (filter_changed) {
         state_->filter_text = query.filter;
@@ -987,7 +1034,7 @@ View Projector::project(const Snapshot& data, const Query& requested, bool final
     }
     auto path = data.root;
     for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it) {
-        if (*it != 0) path = append_path(path, data.directories[*it].name);
+        if (*it != 0) path = detail::join(path, data.directories[*it].name);
         view.trail.push_back(folder_row(data, *it, path));
     }
 
@@ -996,7 +1043,7 @@ View Projector::project(const Snapshot& data, const Query& requested, bool final
         // draws the visible slice from this same continuous list.
         Listing listing;
         state_->tile_rows(data, view.directory, view.location, query.sort,
-                          query.others_limit, stop, &listing);
+                          query.others_limit, stop, 0, 0, &listing);
         view.member_bytes = listing.bytes;
         if (stop.now() || !state_->publish_rows(data, view, listing, stop)) return {};
         return view;
@@ -1025,27 +1072,8 @@ View Projector::project(const Snapshot& data, const Query& requested, bool final
         return view;
     }
     const auto scope_size = selected(view.scope.unique, query.sort);
-    const auto collect = [&](auto&& self, Index dir, const std::wstring& parent,
-                             std::size_t budget, unsigned depth) -> std::vector<Tile> {
-        auto rows = state_->tile_rows(data, dir, parent, query.sort, budget, stop);
-        std::vector<Tile> tiles;
-        tiles.reserve(rows.size());
-        for (auto& row : rows) {
-            if (stop.canceled) return {};
-            Tile tile{std::move(row.row),{}};
-            if (depth < 2 && row.directory != none && scope_size) {
-                const auto share = static_cast<double>(selected(tile.item.size,query.sort)) / scope_size;
-                const auto allowance = static_cast<std::size_t>(share * map_candidate_budget);
-                // Skip branches too small to expand even on a large monitor.
-                if (allowance >= 5)
-                    tile.children = self(self,row.directory,tile.item.path,allowance,depth+1);
-            }
-            tiles.push_back(std::move(tile));
-        }
-        return tiles;
-    };
     view.map_candidates = std::make_shared<const std::vector<Tile>>(
-        collect(collect,view.directory,view.location,map_candidate_budget,0));
+        state_->tile_rows(data,view.directory,view.location,query.sort,map_candidate_budget,stop,scope_size,0));
     if (stop.now()) return {};
     if (final) {
         state_->static_tiles = view.map_candidates;

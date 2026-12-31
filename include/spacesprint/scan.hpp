@@ -23,7 +23,7 @@ struct Snapshot;
 struct Options {
     Backend backend = Backend::directory;
     SortBy sort = SortBy::allocated;
-    unsigned workers = 0; // Automatic when zero.
+    unsigned workers = 0; // Directory reader limit. Automatic when zero.
     std::size_t top = 15;
     std::function<bool()> cancelled; // Optional, must be safe to call from workers.
     // Directory scans publish serially on scanner threads. The snapshot and all
@@ -67,6 +67,8 @@ struct File {
 };
 
 struct Entry {
+    // Unrelated entries can refer to the same immutable UTF-16 text.
+    // Only the file index identifies a shared file object.
     Index file, parent, offset;
     std::uint32_t length;
 };
@@ -80,7 +82,7 @@ struct Issue {
 struct Snapshot {
     std::wstring root;
     Backend backend = Backend::directory;
-    unsigned workers = 0;
+    unsigned workers = 0; // Peak number of directory readers started.
     bool cancelled = false;
     std::uint64_t fallback_directories = 0;
     std::uint64_t metadata_queries = 0;
@@ -98,6 +100,8 @@ struct Snapshot {
     std::vector<Index> largest; // Indices into files.
     std::vector<Issue> issues; // Bounded detail. Root usage holds the full count.
     std::uint64_t volume_serial = 0;
+    std::uint64_t directory_ids_from_page = 0; // Matched against a parent's 128-bit ID.
+    std::uint64_t reused_name_bytes = 0; // UTF-16 bytes not appended during enumeration.
 
     const Usage& usage() const { return directories.front().usage; }
     bool complete() const;

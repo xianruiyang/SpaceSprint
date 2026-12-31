@@ -39,7 +39,7 @@ void help() {
   --backend directory    默认，批量读取目录元数据
   --backend reference    逐文件打开句柄核对元数据
   --backend volume       仅整盘根路径，尝试 NTFS 卷布局，失败时报告并回退
-  --threads N            目录读取线程数，默认至多 4
+  --threads N            目录读取线程上限，默认至多 4，低寻道开销的 NTFS 整盘至多 8
   --top N                大文件与一级目录各显示至多 N 条，默认 15
   --sort allocated       按分配大小排序，默认值。可选 logical
   --json                 输出 UTF-8 JSON
@@ -222,6 +222,8 @@ void print_json(const Snapshot& s, const Arguments& args, const Memory& mem, con
         << ",\"complete\":" << s.complete() << ",\"cancelled\":" << s.cancelled
         << ",\"volume_error\":" << s.volume_error << ",\"volume_stage\":" << quote(s.volume_stage)
         << ",\"fallback_directories\":" << s.fallback_directories << ",\"metadata_queries\":" << s.metadata_queries
+        << ",\"directory_ids_from_page\":" << s.directory_ids_from_page
+        << ",\"reused_name_bytes\":" << s.reused_name_bytes
         << ",\"shared_files\":" << s.shared_files << ",\"usage\":";
     usage_json(s.usage());
     std::cout << ",\"first_file_ms\":" << s.first_file_ms << ",\"enumerate_ms\":" << s.enumerate_ms

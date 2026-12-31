@@ -175,7 +175,7 @@ void Window::toolbar() {
     if (v && !frame_.scanning && (v->total.errors||v->total.reparse))
         stat_text+=L"  ·  跳过 "+count_text(v->total.reparse+v->total.errors);
     const auto label_w=c.width(status,14,600);
-    const auto value_w=(std::min)(c.width(stat_text,14),width_-label_w-405.f);
+    const auto value_w=(std::min)(c.width(stat_text,14),(std::max)(0.f,width_-label_w-(v?766.f:405.f)));
     const Box stat{width_-margin-65-label_w-value_w,top,65+label_w+value_w,h};
     const auto status_color=frame_.incomplete || frame_.cancelled || !frame_.error.empty()?0xa5611du:teal;
     if (hover_.part==Part::details) c.fill(stat,0xe3eef0,6);
@@ -191,7 +191,7 @@ void Window::toolbar() {
     }
     float x=147;
     const bool refresh_here=v->directory && !frame_.scanning && !frame_.cancelled;
-    const auto end=stat.x-(refresh_here ? 46.f:15.f);
+    const auto end=map_controls(stat.x-14)-(refresh_here ? 42.f:10.f);
     c.icon(Icon::folder,x+10,top+16,21,teal,1.6f);
     x+=29;
     const auto n=v->trail.size();
@@ -304,26 +304,7 @@ void Window::map_panel(Box b) {
     }
     const auto& members=map_layout_.visible;
     const auto drawing=map_box_;
-    if (others) {
-        const auto first=members.first, last=first+members.tiles.size();
-        const auto top=drawing.y-40;
-        const auto button=[&](float x,Part action,Icon icon,const wchar_t* label,bool enabled) {
-            const Box area{x,top,83,30};
-            const auto color=enabled?teal:0x97aab1;
-            c.fill(area,!enabled?0xf3f6f7:hover_.part==action?0xd4eee7:0xe8f6f2,6);
-            c.icon(icon,area.x+16,area.cy(),16,color,1.6f);
-            c.text(label,{area.x+28,top,53,30},13,color,600);
-            if (enabled) add(area,action,action==Part::back?L"返回之前的视图  ·  Alt + ←":
-                action==Part::previous_members?L"上一屏  ·  Page Up":L"下一屏  ·  Page Down");
-        };
-        button(drawing.x+2,Part::back,Icon::previous,L"返回",position_>0);
-        button(drawing.right()-176,Part::previous_members,Icon::up,L"上一屏",first!=0);
-        button(drawing.right()-85,Part::next_members,Icon::down,L"下一屏",last<v.matches);
-        if (!members.tiles.empty()) {
-            const auto range=count_text(first+1)+L" – "+count_text(last)+L" / "+count_text(v.matches);
-            c.text(range,{drawing.x+96,top,drawing.w-282,30},14,ink,600);
-        }
-    }
+    if (others) member_bar();
     if (!members.tiles.empty()) {
         map_contents();
     } else {
@@ -344,9 +325,12 @@ void Window::map_panel(Box b) {
 }
 
 void Window::map_contents() {
-    add(map_box_,Part::map_area,L"拖动框选  ·  Ctrl 反选  ·  Shift 追加  ·  Ctrl + Shift 只取消");
+    add(map_box_,Part::map_area,hand_mode_?L"拖动平移  ·  Esc 返回框选":
+        L"拖动框选  ·  Ctrl 反选  ·  Shift 追加  ·  Ctrl + Shift 只取消");
     draw_treemap(canvas_,*view(),map_layout_.visible,map_box_,hits_,hover_,focus_?focus_->path:std::wstring{},
-                 marks_,map_mode_);
+                 marks_,map_drag_ && map_drag_->active?map_drag_->mode:map_mode_,viewport_,
+                 map_drag_?&*map_drag_:nullptr);
+    map_scrollbars();
     if (map_drag_ && map_drag_->active) draw_map_drag();
 }
 
@@ -355,12 +339,14 @@ void Window::draw_map_drag() {
     const bool subtract=drag.mode==MapMode::subtract;
     auto& c=canvas_;
     c.clip(map_box_);
-    std::size_t count=0,removed=0;
+    std::size_t count=0,removed=0,retained=0;
     for (const auto& h:hits_) {
         const auto effect=drag.effect(h,marks_);
         if (effect==MapDrag::Effect::none) continue;
         if (effect==MapDrag::Effect::unmark) ++removed; else ++count;
-        draw_map_effect(c,h,effect,subtract || drag.mode==MapMode::invert);
+        const bool keep=drag.mode==MapMode::replace && marks_.contains(h.row);
+        if (keep) ++retained;
+        draw_map_effect(c,h,effect,!keep);
     }
     auto box=drag.area;
     box.w=(std::max)(1.f,box.w);
@@ -368,9 +354,16 @@ void Window::draw_map_drag() {
     c.fill(box,subtract?0xffb14d:0x28d6b0,0,subtract?.08f:.14f);
     c.border(box,paper,0,3);
     c.border(box,subtract?0x99460b:teal,0,1.5f);
-    const auto label=subtract ? L"取消勾选 "+count_text(removed)+L" 项" : drag.mode==MapMode::invert ?
+    const bool replace=drag.mode==MapMode::replace && count;
+    const auto after=replace ? count : marks_.size()+count-removed;
+    auto label=subtract ? L"取消 "+count_text(removed)+L" 项" : drag.mode==MapMode::invert ?
         L"反选   +"+count_text(count)+L"   −"+count_text(removed) :
-        (drag.mode==MapMode::append?L"追加 ":L"框选 ")+count_text(count)+L" 项   ·   Ctrl 反选";
+        (drag.mode==MapMode::append?L"追加 ":L"框选 ")+count_text(count)+L" 项";
+    if (replace && !marks_.empty()) {
+        label=L"替换   +"+count_text(count-retained)+L"   −"+count_text(marks_.size()-retained);
+    }
+    if (!count && !removed) label=L"未改变勾选";
+    if (!replace || !marks_.empty()) label+=L"   ·   松开后 "+count_text(after)+L" 项";
     const float w=c.width(label,13,600)+24;
     const auto edge_x=drag.start_x==box.x ? box.right() : box.x;
     const auto edge_y=drag.start_y==box.y ? box.bottom() : box.y;
@@ -418,7 +411,7 @@ void Window::list_panel(Box b) {
     }
     if (others) {
         c.text(L"其他项目",{b.x+20,b.y+109,76,31},14,teal,650);
-        c.text(L"滚动查看全部",{b.x+94,b.y+109,b.w-228,31},12,muted);
+        c.text(L"滚动浏览全部",{b.x+94,b.y+109,b.w-228,31},12,muted);
     } else c.text(ranking?L"文件名 / 所在目录":L"名称 / 内容",{b.x+20,b.y+109,b.w-154,31},12,muted);
     c.text(v.query.sort==SortBy::allocated?L"分配大小":L"逻辑大小",
         {b.right()-130,b.y+109,91,31},12,muted,500,Align::right);
@@ -433,7 +426,16 @@ void Window::list_panel(Box b) {
     max_scroll_=(std::max)(0.f,total-list_box_.h);
     scroll_=std::clamp(scroll_,0.f,max_scroll_);
     const auto first=static_cast<std::size_t>(others?std::round(scroll_/item_height_):scroll_/item_height_);
-    if (others) map_layout_.show_members(frame_.view,map_box_,first,static_cast<std::size_t>(capacity));
+    if (others) {
+        const auto rows=static_cast<std::size_t>(capacity);
+        const auto step=MapLayout::page_capacity(map_box_,rows);
+        // The list scrolls continuously. A directly targeted row wins over
+        // its first visible neighbor when the list straddles two map pages.
+        if (member_anchor_ && (*member_anchor_<first || *member_anchor_>=first+rows || *member_anchor_>=count))
+            member_anchor_.reset();
+        const auto anchor=member_anchor_.value_or(count && first+rows>=count?count-1:first);
+        map_layout_.show_members(frame_.view,viewport_.layout(map_box_),anchor,step);
+    }
     if (!count) {
         const auto y=list_box_.cy();
         c.icon(Icon::search,b.cx(),y-40,35,0x94acb5,2.1f);
@@ -487,6 +489,10 @@ void Window::list_panel(Box b) {
         const auto name_w=right-left-bar_width-13;
         c.text(r.name,{left,row.cy()-23,name_w,24},14.5f,ink,600);
         auto sub=detail_text(r,v.location);
+        if (others) {
+            const auto number_text=L"第 "+count_text(i+1)+L" 项";
+            sub=r.kind==Kind::folder?number_text+L"  ·  "+sub:number_text;
+        }
         c.text(compact_path(sub,static_cast<std::size_t>(name_w/6.6f)),
                {left,row.cy()+1,name_w,21},12.5f,muted);
         const auto amount=quantity(r.size,v.query.sort);
@@ -560,6 +566,9 @@ void Window::footer() {
         color=teal; symbol=Icon::copy;
     } else if (!modal() && !notice_.empty()) {
         label=notice_; symbol=notice_icon_; color=symbol==Icon::warning?0x9f591b:teal;
+    } else if (!modal() && (hand_mode_ || pan_)) {
+        label=L"平移树图    ·    拖动查看其他区域    ·    Esc 退出    ·    Ctrl + 0 恢复全图";
+        color=teal;
     } else if (!modal() && hover_.part==Part::tile_mark) {
         label=marks_.contains(hover_.row)?L"取消勾选  ·  ":L"勾选  ·  ";
         label+=hover_.row.name;
@@ -581,8 +590,9 @@ void Window::footer() {
                 map_mode_==MapMode::invert ? (right<370?L"拖框反选 · Esc 退出":L"框内反选    ·    绿色 ＋ 选中    ·    橙色 − 取消    ·    Esc 退出") :
                 map_mode_==MapMode::append ? (right<370?L"拖框追加 · Ctrl 反选":L"图上多选    ·    拖框追加    ·    Ctrl 拖框反选    ·    Esc 退出") :
                 right<310 ? L"Ctrl 拖框反选 · Shift 追加" :
-                view()->query.others_limit ? L"滚动查看全部    ·    Home / End 跳到首尾    ·    双击目录进入，双击文件定位" :
-                L"拖动框选    ·    Ctrl 反选    ·    Shift 追加    ·    Ctrl + Shift 只取消    ·    双击目录下钻";
+                view()->query.others_limit ? L"图上滚轮翻屏    ·    Ctrl + 滚轮缩放    ·    右侧滚动浏览全部" :
+                viewport_.level ? L"滚轮缩放    ·    中键拖动平移    ·    Ctrl + 0 恢复全图    ·    左键框选" :
+                L"滚轮缩放    ·    拖动框选    ·    Ctrl 反选    ·    Shift 追加    ·    Ctrl + Shift 只取消";
             symbol=Icon::crosshair;
         }
     } else label=L"拖入文件夹开始扫描    ·    执行清理前会显示确认清单";
@@ -629,16 +639,17 @@ void Window::paint(HDC dc, const RECT* dirty) {
     // Copy notifications, progress and paging change only an opaque area.
     // If any other damage has coalesced with that request, paint normally.
     if (dirty && !hits_.empty()) {
-        if (map_drag_ && map_drag_->active && view() && !modal()) {
+        if (((map_drag_ && map_drag_->active) || pan_) && view() && !modal()) {
             const auto area=map_rect();
             if (EqualRect(dirty,&area)) {
                 // Reuse the full map page, including items below the list viewport.
                 std::erase_if(hits_,[](const Hit& h) {
-                    return h.part==Part::map_area || h.part==Part::tile ||
+                    return h.part==Part::map_horizontal || h.part==Part::map_vertical ||
+                        h.part==Part::map_area || h.part==Part::tile ||
                         h.part==Part::tile_mark || h.part==Part::group_entry;
                 });
                 canvas_.begin(dc,area,scale_);
-                canvas_.fill(map_box_.inset(-2),paper);
+                canvas_.fill(map_box_.inset(viewport_.level?-12.f:-2.f),paper);
                 map_contents();
                 canvas_.end();
                 return;
@@ -681,14 +692,13 @@ void Window::paint(HDC dc, const RECT* dirty) {
     canvas_.begin(dc,client,scale_);
     header();
     if (view()) {
-        toolbar();
         const auto default_width=std::clamp(width_*.338f,348.f,530.f);
         const float right_w=preferred_list_width_>0?std::clamp(preferred_list_width_,348.f,
             (std::max)(348.f,width_-2*margin-gap-450.f)):default_width;
         const float body_height=height_-126-71;
         const Box map{margin,124,width_-2*margin-gap-right_w,body_height};
         map_box_=map_content_bounds(map,view()->query.others_limit!=0);
-        if (!view()->query.others_limit) map_layout_.fit(*view(),map_box_);
+        if (!view()->query.others_limit) map_layout_.fit(*view(),viewport_.layout(map_box_));
         list_panel_box_={map.right()+gap,map.y,right_w,body_height};
         const Box divider{map.right()+1,map.y,gap-2,body_height};
         const bool hot=resizing_list_ || hover_.part==Part::divider;
@@ -696,6 +706,7 @@ void Window::paint(HDC dc, const RECT* dirty) {
         canvas_.fill({divider.cx()-2,divider.cy()-22,4,44},hot?teal:0xbccfd5,2);
         add(divider,Part::divider,L"拖动调整列表宽度，双击恢复默认宽度");
         list_panel(list_panel_box_);
+        toolbar();
         map_panel(map);
     } else {
         map_layout_={};

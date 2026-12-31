@@ -53,6 +53,7 @@ std::size_t entry_size(Bytes bytes, DWORD next, std::size_t header) {
 }
 
 bool read_names(Bytes bytes, Record& record) {
+    std::size_t used = 0;
     while (!bytes.empty()) {
         if (bytes.size() < name_header) {
             return false;
@@ -69,13 +70,15 @@ bool read_names(Bytes bytes, Record& record) {
         // A DOS-only entry is an alias. PRIMARY | DOS is a real name.
         constexpr DWORD name_flags = FILE_LAYOUT_NAME_ENTRY_PRIMARY | FILE_LAYOUT_NAME_ENTRY_DOS;
         if ((name.Flags & name_flags) != FILE_LAYOUT_NAME_ENTRY_DOS) {
-            auto& link = record.names.emplace_back();
+            if (used == record.names.size()) record.names.emplace_back();
+            auto& link = record.names[used++];
             link.parent = name.ParentFileReferenceNumber;
             link.text.resize(name.FileNameLength / sizeof(wchar_t));
             std::memcpy(link.text.data(), bytes.data() + name_header, name.FileNameLength);
         }
 
         if (name.NextNameOffset == 0) {
+            record.names.resize(used);
             return true;
         }
         bytes = bytes.subspan(length);
@@ -140,8 +143,10 @@ bool read_file(Bytes bytes, const FILE_LAYOUT_ENTRY& file, Record& record) {
 
     record.id = file.FileReferenceNumber;
     record.attributes = file.FileAttributes;
+    record.logical = record.allocated = 0;
     record.size_known = (file.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 
+    if (!names) record.names.clear();
     if (names != 0) {
         const auto end = streams > names ? streams : bytes.size();
         if (!read_names(bytes.subspan(names, end - names), record)) {
@@ -172,6 +177,9 @@ DWORD read_page(Bytes bytes, const std::function<bool(Record&&)>& consume,
     }
 
     bytes = bytes.subspan(page.FirstFileOffset);
+    // The consumer may move the record. When it only copies data into
+    // its compact pending blocks, reuse the name buffers on the next row.
+    Record record{};
     for (DWORD index = 0; index < page.FileEntryCount; ++index) {
         FILE_LAYOUT_ENTRY file;
         if (bytes.size() < sizeof(file)) {
@@ -184,7 +192,6 @@ DWORD read_page(Bytes bytes, const std::function<bool(Record&&)>& consume,
             return ERROR_INVALID_DATA;
         }
 
-        Record record{};
         if (!read_file(bytes.first(length), file, record)) {
             return ERROR_INVALID_DATA;
         }

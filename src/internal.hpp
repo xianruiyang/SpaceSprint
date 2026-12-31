@@ -51,6 +51,7 @@ public:
     // A shallow refresh may consume an exact match before copying its name
     // or inserting its identity into the per-directory builder.
     std::function<bool(std::wstring_view, const Meta&)> reuse_file;
+    void share_leaf_names() { share_names_ = true; }
     Index directory(Index parent, std::wstring_view name, FileId id = {});
     void file(Index parent, std::wstring_view name, Meta meta, bool recheck = true);
     struct DirectBatch {
@@ -87,6 +88,18 @@ private:
     using LinkPage = std::array<Index, link_page_size>;
     std::vector<std::unique_ptr<LinkPage>> link_pages_;
     Index& next_link(Index entry);
+    // New, unaliased entries in one directory contribute the same totals
+    // to every ancestor. Flush before an alias can change their ownership.
+    struct FileBatch {
+        Index parent = none;
+        std::uint32_t count = 0, unknown_ids = 0, unknown_sizes = 0;
+        Bytes bytes;
+    } pending_;
+    void flush_files();
+    // Direct-mapped cache of entry indices, never pointers into growing arrays.
+    bool share_names_ = false;
+    std::vector<Index> recent_names_;
+    Index store_name(std::wstring_view name, Index entry);
     // Open addressing: slots contain object indices only. Keys live in files.
     std::vector<Index> slots_;
     std::size_t grow_at_ = none, expected_end_ = 0;
@@ -95,7 +108,7 @@ private:
     std::size_t find_slot(FileId id) const;
     Index ancestor(Index left, Index right) const;
     void recheck_link(File& existing, Index parent, std::wstring_view name, const Meta& observed);
-    void stream_file(Index object, Index parent, const File& previous);
+    void stream_alias(Index object, Index parent, const File& previous);
     template<bool summarize>
     void rank(const std::vector<bool>* shared = nullptr);
 };

@@ -85,13 +85,15 @@ Color path_color(const std::vector<MapCell>& tiles, const Row& entry) {
     return 0x63808d;
 }
 
-MapDrag::Effect MapDrag::effect(const Hit& h, const Selection& marks) const {
-    if (!active || (h.expanded && mode!=MapMode::subtract) || h.row.path.empty() ||
-        (h.part!=Part::tile && h.part!=Part::group_entry)) return Effect::none;
+bool MapDrag::touches(Box bounds) const {
     // Ignore a grazing edge, but keep a target even on the smallest tiles.
-    const auto b=h.bounds.inset((std::min)({2.f,h.bounds.w*.2f,h.bounds.h*.2f}));
-    if (area.right()<=b.x || area.x>=b.right() || area.bottom()<=b.y || area.y>=b.bottom())
-        return Effect::none;
+    const auto b=bounds.inset((std::min)({5.f,bounds.w*.15f,bounds.h*.15f}));
+    return active && area.right()>b.x && area.x<b.right() && area.bottom()>b.y && area.y<b.bottom();
+}
+
+MapDrag::Effect MapDrag::effect(const Hit& h, const Selection& marks) const {
+    if ((h.expanded && mode!=MapMode::subtract) || h.row.path.empty() ||
+        (h.part!=Part::tile && h.part!=Part::group_entry) || !touches(h.bounds)) return Effect::none;
     if (mode==MapMode::replace) return Effect::mark;
     if (!marks.contains(h.row)) return mode==MapMode::subtract ? Effect::none : Effect::mark;
     return mode==MapMode::append ? Effect::none : Effect::unmark;
@@ -176,13 +178,17 @@ bool aggregate(const Row& r) {
     return r.kind == Kind::others || r.kind == Kind::shared;
 }
 
+float folder_header(Box b,bool nested) {
+    return nested?49.f:b.w>258?39.f:56.f;
+}
+
 Box folder_interior(Box b, bool nested) {
+    const auto header=folder_header(b,nested);
     if (nested) {
         if (b.w<107 || b.h<136 || b.w*b.h<22000) return {};
-        return {b.x+2,b.y+49,b.w-4,b.h-51};
+        return {b.x+2,b.y+header,b.w-4,b.h-header-2};
     }
     if (b.w<112 || b.h<117 || b.w*b.h<25600) return {};
-    const float header=b.w>258?39.f:56.f;
     return {b.x+4,b.y+header,b.w-8,b.h-header-4};
 }
 
@@ -191,11 +197,19 @@ struct PreviewGrid {
     float pad=0, start=0, bottom=0;
 };
 
+// In shallow groups put the details link beside the total. A separate
+// bottom button would use the only space available for member names.
+bool inline_group(Box b) {
+    return b.w>=210 && b.h>=40 && b.h<145;
+}
+
 PreviewGrid preview_grid(Box b, bool nested) {
-    if (b.w<142 || b.h<145) return {};
-    const float pad=nested?9.f:13.f;
-    const float start=nested?51.f:61.f;
-    const float bottom=b.h-pad-38;
+    const bool compact=inline_group(b);
+    if (b.w<142 || (!compact && b.h<145)) return {};
+    const float pad=compact?8.f:nested?9.f:13.f;
+    const float start=compact?39.f:nested?51.f:61.f;
+    const float bottom=b.h-pad-(compact?0.f:38.f);
+    if (bottom-start<34) return {};
     const auto rows=static_cast<std::size_t>((bottom-start)/34);
     const auto columns=(std::max)(1u,static_cast<unsigned>((b.w-2*pad+6)/222));
     return {columns,rows,pad,start,bottom};
@@ -332,25 +346,29 @@ std::vector<MapCell> fit_level(const std::vector<Tile>& source, Box bounds, cons
 
 bool compact_check(Box b) { return b.w<60 || b.h<30; }
 
-bool show_check(const MapCell& cell, bool hot, bool checked, bool multi) {
-    if (aggregate(cell.item)) return false;
+bool show_check(const MapCell& cell, Box b, bool hot, bool checked, bool multi) {
+    if (aggregate(cell.item) || b.w<min_width || b.h<min_height) return false;
     if (cell.compact || !cell.children.empty()) return true;
-    const auto b=cell.bounds;
-    return !compact_check(b) &&
-        (hot || checked || multi || (b.w>=142 && b.h>=62));
+    return hot || checked || multi || (b.w>=142 && b.h>=62);
 }
 
 void tile_check(Canvas& c, std::vector<Hit>& hits, const Hit& hover, std::size_t owner,
                 float x, float y, bool checked, bool light) {
-    const Box target{x-14,y-14,28,28};
     auto& tile=hits[owner];
+    const bool tiny=compact_check(tile.bounds);
+    if (tiny) {
+        x=tile.bounds.right()-11;
+        y=tile.bounds.y+12;
+    }
+    const auto side=tiny?20.f:28.f;
+    const Box target{x-side/2,y-side/2,side,side};
     const bool hot=hover.part==Part::tile_mark && hover.row.path==tile.row.path;
-    const auto square=target.inset(5);
+    const auto square=target.inset(tiny?3.f:5.f);
     tile.check_box=square;
     if (checked) {
         c.fill(square,hot?0x075946:teal,4);
         c.border(square,paper,4,1.5f);
-        c.icon(Icon::check,x,y,15,paper,2);
+        c.icon(Icon::check,x,y,tiny?12.f:15.f,paper,2);
     } else {
         c.fill(square,paper,4,hot?1.f:light?.79f:.12f);
         c.border(square.inset(.75f),hot?teal:light?0x65848b:paper,3.5f,hot?2.2f:1.5f);
@@ -359,9 +377,7 @@ void tile_check(Canvas& c, std::vector<Hit>& hits, const Hit& hover, std::size_t
 }
 
 Box small_check_box(Box b) {
-    const auto size=(std::min)({18.f,b.w-2,b.h-2});
-    const float y=b.h>=55?b.bottom()-15:b.cy();
-    return {b.cx()-size*.5f,y-size*.5f,size,size};
+    return {b.right()-18,b.y+5,14,14};
 }
 
 void small_check(Canvas& c, Box b) {
@@ -425,6 +441,23 @@ void draw_compact(Canvas& c, const Row& r, Box b, Color base, std::uint64_t byte
 void draw_title(Canvas& c, const Row& r, Box bounds, Color fg, Color secondary,
                 std::uint64_t bytes, float title_size, bool nested, bool checkbox) {
     if (bounds.w < 31 || bounds.h < 20) return;
+    if (r.kind==Kind::others && inline_group(bounds)) {
+        const auto label=L"其他 "+count_text(r.members)+L" 项";
+        const auto size=size_text(bytes);
+        const auto name_width=c.width(label,14,600)+3;
+        const auto byte_width=c.width(size,13,500)+3;
+        const bool full=bounds.w>=name_width+byte_width+136;
+        const float h=bounds.h<81?bounds.h:39.f;
+        const Box link{bounds.right()-(full?90.f:34.f),bounds.y+h/2-13,full?82.f:26.f,26};
+        const Box text{bounds.x+11,bounds.y,link.x-bounds.x-18,h};
+        c.text(label,text,14,fg,600);
+        if (text.w>=name_width+byte_width+12)
+            c.text(size,{text.x+name_width+12,text.y,byte_width,text.h},13,secondary,500);
+        c.fill(link,paper,6);
+        if (full) c.text(L"查看全部",{link.x+8,link.y,56,link.h},13,teal,600);
+        c.icon(Icon::chevron,link.right()-13,link.cy(),15,teal,1.8f);
+        return;
+    }
     if (r.kind==Kind::others && bounds.h<34 && bounds.w>=98) {
         auto caption=L"其他 "+count_text(r.members)+L" 项";
         if (bounds.w>=200) caption+=L"   ·   "+size_text(bytes);
@@ -434,8 +467,8 @@ void draw_title(Canvas& c, const Row& r, Box bounds, Color fg, Color secondary,
     }
     const auto name = r.kind == Kind::others && bounds.w < 83 ?
         std::wstring_view(L"其他") : std::wstring_view(r.name);
-    if (bounds.w < 57) {
-        draw_name(c,r,name,{bounds.x+3,bounds.y+1,bounds.w-6,19},12,fg);
+    if (bounds.w < 57 || (checkbox && compact_check(bounds))) {
+        draw_name(c,r,name,{bounds.x+3,bounds.y+1,bounds.w-(checkbox?24:6),19},12,fg);
         return;
     }
     const float padding = bounds.w < 94 ? 6.f : nested ? 9.f : 13.f;
@@ -479,7 +512,7 @@ void draw_group_preview(Canvas& c, const MapCell& group, Box b, SortBy sort, std
     const auto rows=(count+columns-1)/columns;
     const auto step=(std::min)(44.f,(grid.bottom-grid.start)/static_cast<float>(rows));
     const Box label{b.x+grid.pad,b.y+(nested?5.f:11.f),b.w-2*grid.pad,25};
-    if (b.w>=245 && total && total!=unknown) {
+    if (b.w>=245 && !inline_group(b) && total && total!=unknown) {
         wchar_t share[40]{};
         swprintf_s(share,L"占本层 %.1f%%",100.0 * quantity(group.item.size,sort) / total);
         c.text(share,label,13,nested?muted:0xe6f1f4,500,Align::right);
@@ -513,38 +546,90 @@ void draw_group_preview(Canvas& c, const MapCell& group, Box b, SortBy sort, std
 bool same_box(Box a,Box b) {
     return a.x==b.x && a.y==b.y && a.w==b.w && a.h==b.h;
 }
+
+Box intersection(Box b,Box clip) {
+    const auto x=(std::max)(b.x,clip.x), y=(std::max)(b.y,clip.y);
+    return {x,y,(std::max)(0.f,(std::min)(b.right(),clip.right())-x),
+                (std::max)(0.f,(std::min)(b.bottom(),clip.bottom())-y)};
+}
+
 } // namespace
+
+Box MapCell::label_box(Box screen,bool nested) const {
+    if (item.kind==Kind::folder && !children.empty()) screen.h=folder_header(screen,nested);
+    return screen;
+}
+
+Box MapCell::hit_box(Box label,Box clip) const {
+    // A sliver along the panned edge gives context, but has no label to
+    // identify what a marquee would add. Keep it out of the hit list.
+    const auto target=intersection(label,clip);
+    return target.w>=(compact?48:31) && target.h>=20 ? target : Box{};
+}
+
+const MapCell* MapLayout::find(const Row& row) const {
+    const auto visit=[&](auto&& self,const std::vector<MapCell>& cells)->const MapCell* {
+        for (const auto& cell:cells) {
+            const auto& entry=cell.item;
+            if (row.kind==entry.kind && (aggregate(row) ? row.aggregate_parent==entry.aggregate_parent :
+                row.path==entry.path)) return &cell;
+            if (entry.kind==Kind::folder && !cell.children.empty()) {
+                if (auto* found=self(self,cell.children)) return found;
+            }
+        }
+        return nullptr;
+    };
+    return visit(visit,visible.tiles);
+}
 
 void MapLayout::fit(const View& view, Box bounds) {
     members_.reset();
     visible.first=0;
     visible.bars=false;
+    visible.page_size=0;
     if (!view.map_candidates) {
         source_.reset();
         visible.tiles.clear();
+        groups.clear();
         return;
     }
     if (same_box(bounds,bounds_) && source_.lock()==view.map_candidates) return;
     visible.tiles=fit_level(*view.map_candidates,bounds,view.location,
         quantity(view.scope.unique,view.query.sort),view.query.sort,false);
+    // Include groups outside the current crop. They remain navigable even
+    // when their small gray block isn't on the screen.
+    groups.clear();
+    const auto collect=[&](auto&& self,const std::vector<MapCell>& cells)->void {
+        for (const auto& cell:cells)
+            if (cell.item.kind==Kind::others) groups.push_back(cell.item);
+        for (const auto& cell:cells)
+            if (cell.item.kind==Kind::folder && !cell.children.empty()) self(self,cell.children);
+    };
+    collect(collect,visible.tiles);
     source_=view.map_candidates;
     bounds_=bounds;
 }
 
+std::size_t MapLayout::page_capacity(Box viewport, std::size_t list_rows) {
+    const auto columns=static_cast<std::size_t>((std::max)(1.f,viewport.w/155));
+    const auto rows=static_cast<std::size_t>((std::max)(1.f,viewport.h/88));
+    return (std::max)(columns*rows,list_rows);
+}
+
 void MapLayout::show_members(const std::shared_ptr<const View>& view, Box bounds,
-                             std::size_t first, std::size_t list_rows) {
-    // The list is a viewport into the larger map page. Keep that page
-    // still when a click scrolls its corresponding row into the list.
+                             std::size_t member, std::size_t capacity) {
     source_.reset();
+    groups.clear();
     const auto count=view->row_count();
-    const auto columns=static_cast<std::size_t>((std::max)(1.f,bounds.w/155));
-    const auto rows=static_cast<std::size_t>((std::max)(1.f,bounds.h/88));
-    const auto page=(std::min)(count,(std::max)(columns*rows,list_rows));
-    const bool same_page=members_.lock()==view && visible.tiles.size()==page && first>=visible.first &&
-        (std::min)(count,first+list_rows)<=visible.first+page;
+    // Pages have fixed boundaries. In particular, a short last page must
+    // not borrow rows from the previous one or change the backward step.
+    const auto first=count ? (std::min)(member,count-1)/capacity*capacity : 0;
+    const auto page=(std::min)(count-first,capacity);
+    visible.page_size=capacity;
+    const bool same_page=members_.lock()==view && visible.first==first && visible.tiles.size()==page;
     if (same_page && same_box(bounds,bounds_)) return;
     if (!same_page) {
-        visible.first=(std::min)(first,count-page);
+        visible.first=first;
         visible.tiles.clear();
         visible.tiles.reserve(page);
         for (std::size_t i=0;i<page;++i)
@@ -569,7 +654,7 @@ void draw_map_effect(Canvas& c, const Hit& h, MapDrag::Effect effect, bool show_
     c.border(b.inset(1),remove?0x823b08:navy,3,2);
     c.border(b.inset(2.5f),remove?0xffc173:mint,2,1.5f);
     if (!show_sign || b.w<13 || b.h<13) return;
-    // Cover the old tick even when a narrow tile puts it near the bottom.
+    // Use the checkbox slot without covering the distinguishing name suffix.
     const auto mark=h.check_box.w ? h.check_box :
         h.part==Part::group_entry ? Box{b.x+9,b.cy()-9,18,18} :
         compact_check(b) ? small_check_box(b) : Box{b.right()-25,b.y+6,18,18};
@@ -582,8 +667,11 @@ void draw_map_effect(Canvas& c, const Hit& h, MapDrag::Effect effect, bool show_
 
 void draw_treemap(Canvas& c, const View& view, const MemberSlice& members, Box box,
                   std::vector<Hit>& hits, const Hit& hover, const std::wstring& focus,
-                  const Selection& marks, MapMode mode) {
-    const bool multi=mode!=MapMode::replace;
+                  const Selection& marks, MapMode mode, const MapViewport& viewport, const MapDrag* drag) {
+    const bool multi=mode!=MapMode::replace && !(drag && drag->active);
+    const auto reserve_sign=[&](Box target) {
+        return multi || (drag && drag->mode!=MapMode::subtract && drag->touches(target));
+    };
     const auto& tiles = members.tiles;
     const auto value = [&](const Row& r) { return quantity(r.size, view.query.sort); };
     const bool bars=members.bars;
@@ -592,7 +680,8 @@ void draw_treemap(Canvas& c, const View& view, const MemberSlice& members, Box b
     for (std::size_t i=0;i<tiles.size();++i) {
         const auto& tile=tiles[i];
         const auto& r = tile.item;
-        const Box b=tile.bounds;
+        const Box cell=viewport.screen(tile.bounds,box);
+        const Box b=intersection(cell,box);
         if (b.w <= 1 || b.h <= 1) continue;
         const bool marked = marks.contains(r);
         const bool selected = !r.path.empty() && focus == r.path;
@@ -602,38 +691,45 @@ void draw_treemap(Canvas& c, const View& view, const MemberSlice& members, Box b
             (hover.part==Part::tile_mark && hover.row.path==r.path);
         const Color base = aggregate(r) ? 0x647989 : group_color(members.first+i);
         const bool inset = r.kind == Kind::folder && !tile.children.empty();
-        const bool wide = b.w > 258;
-        const float header = wide ? 39.f : 56.f;
+        // Keep captions in the visible portion. Only the real header may
+        // target an expanded folder, even when it has scrolled out of sight.
+        const auto target=tile.hit_box(tile.label_box(cell,false),box);
+        const bool wide=target.w>258 && target.h>=37;
         const bool checkbox=(mode!=MapMode::subtract || marked) &&
-            show_check(tile,hot,marked,multi);
+            show_check(tile,target,hot,marked,reserve_sign(target));
         const auto strength = hot || selected ? .1f : 0.f;
         const Color title = mix(base, navy, .09f);
         const float radius = (std::min)({7.f, b.w*.15f, b.h*.15f});
-        if (tile.compact) draw_compact(c,r,b,base,value(r),hot || selected || marked);
+        if (tile.compact && b.w>=48 && b.h>=20) draw_compact(c,r,b,base,value(r),hot || selected || marked);
         else c.fill(b, bars ? mix(base, paper, hot || selected ? .79f : .91f) :
                  mix(title, paper, strength), radius);
         const auto tile_hit=hits.size();
-        hits.push_back({{b.x,b.y,b.w,inset?header:b.h},Part::tile,r,i,{},inset});
+        if (target.w)
+            hits.push_back({target,Part::tile,r,i,{},inset});
         if (bars) {
+            if (b.w<31 || b.h<20) continue;
             draw_title(c,r,b,ink,muted,value(r),b.w > 185 ? 16.f : 13.f,false,checkbox);
             const auto ratio = static_cast<double>(value(r))/static_cast<double>(value(tiles.front().item));
             const auto width = b.w-24;
-            c.fill({b.x+12,b.bottom()-16,width,5},paper,2);
-            c.fill({b.x+12,b.bottom()-16,(std::max)(2.f,width*static_cast<float>(ratio)),5},base,2);
+            if (b.h>62) {
+                c.fill({b.x+12,b.bottom()-16,width,5},paper,2);
+                c.fill({b.x+12,b.bottom()-16,(std::max)(2.f,width*static_cast<float>(ratio)),5},base,2);
+            }
         } else if (inset) {
             const float offset = 24.f;
             if (wide) {
                 c.icon(Icon::folder, b.x + 21, b.y + 19, 18, paper, 1.5f);
                 const auto label = size_text(value(r));
                 const auto label_width = c.width(label, 14, 600) + 3;
-                c.text(r.name, {b.x + 36, b.y, b.w - 60 - label_width - offset, header}, 16, paper, 600);
-                c.text(label, {b.right() - label_width - 13 - offset, b.y, label_width, header},
+                c.text(r.name, {b.x + 36, b.y, b.w - 60 - label_width - offset, target.h}, 16, paper, 600);
+                c.text(label, {b.right() - label_width - 13 - offset, b.y, label_width, target.h},
                        14, 0xf1f9fb, 600, Align::right);
-            } else draw_title(c, r, {b.x,b.y,b.w,57}, paper, 0xeef6fa, value(r), 15, false, checkbox);
+            } else draw_title(c,r,target,paper,0xeef6fa,value(r),15,false,checkbox);
             const auto draw_branch = [&](auto&& self, const MapCell& branch, std::size_t j,
                                          bool detail, std::uint64_t parent_size) -> void {
                 const auto& child = branch.item;
-                const Box inner=branch.bounds;
+                const Box branch_box=viewport.screen(branch.bounds,box);
+                const Box inner=intersection(branch_box,box);
                 if (inner.w < 1 || inner.h < 1) return;
                 const auto id = next_id++;
                 const bool child_hot = (hover.part==Part::tile && hover.index==id) ||
@@ -646,17 +742,18 @@ void draw_treemap(Canvas& c, const View& view, const MemberSlice& members, Box b
                                    detail ? .67f + shade*.055f : .55f + shade*.070f;
                 const auto child_bg = mix(base, paper, tone + (child_hot ? .09f : 0));
                 const auto child_fg = mix(base, navy, .68f);
-                if (branch.compact)
+                if (branch.compact && inner.w>=48 && inner.h>=20)
                     draw_compact(c,child,inner,base,value(child),child_hot || child_selected || child_checked);
                 else c.fill(inner, child_bg, (std::min)({4.f,inner.w*.18f,inner.h*.18f}));
                 const auto child_hit=hits.size();
-                hits.push_back({{inner.x,inner.y,inner.w,expand?49.f:inner.h},
-                                Part::tile,child,id,{},expand});
+                const auto child_target=branch.hit_box(branch.label_box(branch_box,true),box);
+                if (child_target.w)
+                    hits.push_back({child_target,Part::tile,child,id,{},expand});
                 const bool roomy = inner.w > 160 && inner.h > 75;
                 const bool check=(mode!=MapMode::subtract || child_checked) &&
-                    show_check(branch,child_hot,child_checked,multi);
+                    show_check(branch,child_target,child_hot,child_checked,reserve_sign(child_target));
                 if (!branch.compact)
-                    draw_title(c, child, inner, child_fg, mix(base, navy, .48f), value(child),
+                    draw_title(c, child, child_target, child_fg, mix(base, navy, .48f), value(child),
                                roomy ? (expand ? 16.f : 15.f) : 13.f, true, check);
                 if (expand) {
                     for (std::size_t k=0;k<branch.children.size();++k)
@@ -668,7 +765,7 @@ void draw_treemap(Canvas& c, const View& view, const MemberSlice& members, Box b
                 if (check)
                     tile_check(c,hits,hover,child_hit,inner.right()-16,
                                branch.compact?inner.cy():inner.y+15,child_checked,true);
-                else if (child_checked) small_check(c,inner);
+                else if (child_checked && child_target.w) small_check(c,child_target);
             };
             for (std::size_t j=0;j<tile.children.size();++j)
                 draw_branch(draw_branch,tile.children[j],j,false,value(r));
@@ -685,7 +782,7 @@ void draw_treemap(Canvas& c, const View& view, const MemberSlice& members, Box b
         if (checkbox)
             tile_check(c,hits,hover,tile_hit,b.right()-17,tile.compact?b.cy():b.y+(inset && wide?19.f:15.f),
                        marked,bars || tile.compact);
-        else if (marked) small_check(c,b);
+        else if (marked && target.w) small_check(c,target);
     }
     c.unclip();
 }

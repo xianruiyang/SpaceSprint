@@ -2,9 +2,12 @@
 #include "volume_layout.hpp"
 #include "win_handle.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -25,10 +28,24 @@ struct Folder {
 };
 
 struct Pending {
-    Frn parent;
-    std::wstring name;
-    Meta meta;
-    bool recheck;
+    Frn parent, id;
+    std::uint64_t logical, allocated;
+    Index name_end;
+    bool recheck, reparse;
+};
+
+// In particular, MSVC's deque would allocate a block per large Pending.
+// Pack the paths together, keeping only offsets into a block-local UTF-16
+// buffer. Release the whole block as soon as it has been imported.
+struct PendingBlock {
+    static constexpr std::size_t limit = 2048;
+    std::vector<Pending> paths;
+    std::vector<wchar_t> names;
+
+    PendingBlock() {
+        paths.reserve(limit);
+        names.reserve(limit * 24);
+    }
 };
 
 bool valid_leaf(std::wstring_view name) {
@@ -52,6 +69,7 @@ public:
         const bool directory = (r.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         const bool reparse = (r.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         const bool special = (r.attributes & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0;
+        if (!directory && !reparse) ++objects_;
         for (auto& name : r.names) {
             if (!valid_leaf(name.text)) { invalid_ = true; return false; }
             if (directory) {
@@ -60,18 +78,16 @@ public:
                     return false;
                 }
             } else {
-                Meta meta;
-                meta.id = {r.id, 0};
-                meta.reparse = reparse;
-                if (r.size_known) {
-                    meta.logical = r.logical;
-                    meta.allocated = r.allocated;
-                }
                 // A resident stream needs no extra clusters, but its standard
                 // allocation may be nonzero. Keep both backends on the same basis.
                 const bool check_resident = r.size_known && r.logical && !r.allocated;
-                files_.push_back({name.parent, std::move(name.text), meta,
-                                  !r.size_known || special || check_resident});
+                if (blocks_.empty() || blocks_.back().paths.size() == PendingBlock::limit ||
+                    blocks_.back().names.size() >= 128 * 1024) blocks_.emplace_back();
+                auto& block = blocks_.back();
+                block.names.insert(block.names.end(), name.text.begin(), name.text.end());
+                block.paths.push_back({name.parent, r.id, r.size_known ? r.logical : unknown,
+                    r.size_known ? r.allocated : unknown, static_cast<Index>(block.names.size()),
+                    !r.size_known || special || check_resident, reparse});
             }
         }
         return true;
@@ -80,27 +96,56 @@ public:
     bool invalid() const { return invalid_; }
 
     void reduce() {
+        auto& out = builder_.result;
+        out.directories.reserve(dirs_.size());
         for (auto& [id, dir] : dirs_) {
             if (builder_.stopped()) { builder_.result.cancelled = true; return; }
             if (!dir.resolved) resolve(id);
         }
-        while (!files_.empty()) {
-            if (builder_.stopped()) { builder_.result.cancelled = true; return; }
-            auto& file = files_.front();
-            const auto parent = resolve(file.parent);
-            if (parent != none) {
-                if (file.recheck && !file.meta.reparse) {
-                    ++builder_.result.metadata_queries;
-                    auto current = inspect(extended_path(join(builder_.result.directory_path(parent), file.name)));
-                    if (!current.error && current.id == file.meta.id) file.meta = current;
+        // Resolve once before sizing the final arrays. Excluded subtrees
+        // must not inflate the reservation. Drop the parent map before the
+        // final snapshot and its file-ID index grow.
+        std::size_t paths = 0, units = 0;
+        for (auto& block : blocks_) {
+            if (builder_.stopped()) { out.cancelled = true; return; }
+            Index start = 0;
+            for (auto& file : block.paths) {
+                file.parent = resolve(file.parent);
+                if (file.parent != none && !file.reparse) {
+                    ++paths;
+                    units += file.name_end - start;
+                }
+                start = file.name_end;
+            }
+        }
+        decltype(dirs_)().swap(dirs_);
+        if (paths >= none || units >= none) throw std::length_error("Volume exceeds snapshot index capacity");
+        out.entries.reserve(paths);
+        out.files.reserve((std::min)(objects_, paths));
+        out.names.reserve(units);
+        while (!blocks_.empty()) {
+            const auto& block = blocks_.front();
+            Index start = 0;
+            for (const auto& file : block.paths) {
+                if (builder_.stopped()) { out.cancelled = true; return; }
+                const std::wstring_view name(block.names.data() + start, file.name_end - start);
+                start = file.name_end;
+                const auto parent = static_cast<Index>(file.parent);
+                if (parent == none) continue;
+                if (file.reparse) { builder_.skip(parent); continue; }
+                Meta meta{{file.id, 0}, file.logical, file.allocated};
+                if (file.recheck) {
+                    ++out.metadata_queries;
+                    const auto current = inspect(extended_path(join(out.directory_path(parent), name)));
+                    if (!current.error && current.id == meta.id) meta = current;
                     else {
-                        file.meta.error = current.error ? current.error : ERROR_FILE_INVALID;
-                        file.meta.allocated = unknown;
+                        meta.error = current.error ? current.error : ERROR_FILE_INVALID;
+                        meta.allocated = unknown;
                     }
                 }
-                builder_.file(parent, file.name, file.meta);
+                builder_.file(parent, name, meta);
             }
-            files_.pop_front();
+            blocks_.pop_front();
         }
     }
 
@@ -117,18 +162,19 @@ private:
             auto& dir = it->second;
             if (dir.resolved) { parent = dir.index; break; }
             dir.visiting = true;
-            path_.push_back(&dir);
+            path_.emplace_back(id, &dir);
             id = dir.parent;
         }
         for (auto it = path_.rbegin(); it != path_.rend(); ++it) {
-            auto& dir = **it;
+            auto& dir = *it->second;
             if (parent != none) {
                 if (dir.reparse) { builder_.skip(parent); parent = none; }
-                else parent = builder_.directory(parent, dir.name);
+                else parent = builder_.directory(parent, dir.name, {it->first, 0});
             }
             dir.resolved = true;
             dir.visiting = false;
             dir.index = parent;
+            std::wstring().swap(dir.name);
         }
         return parent;
     }
@@ -137,8 +183,9 @@ private:
     const Frn root_;
     bool invalid_ = false;
     std::unordered_map<Frn, Folder> dirs_;
-    std::deque<Pending> files_;
-    std::vector<Folder*> path_;
+    std::deque<PendingBlock> blocks_;
+    std::size_t objects_ = 0;
+    std::vector<std::pair<Frn, Folder*>> path_;
 };
 
 layout::Status try_volume(Builder& builder, wchar_t drive) {
@@ -158,7 +205,12 @@ layout::Status try_volume(Builder& builder, wchar_t drive) {
     auto status = layout::enumerate(drive, [&](layout::Record&& r) { return tree.consume(std::move(r)); });
     if (tree.invalid() || (!status.error && !status.records))
         return {ERROR_INVALID_DATA, status.records, L"layout-entries"};
-    if (!status.error) tree.reduce();
+    if (!status.error) {
+        const auto identity = handle_identity(root.value, root_info);
+        builder.result.directories.front().id = identity.id;
+        builder.result.volume_serial = identity.volume_serial;
+        tree.reduce();
+    }
     return status;
 }
 } // namespace

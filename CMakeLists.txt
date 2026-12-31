@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SpaceSprint VERSION 0.4.12 LANGUAGES CXX)
+project(SpaceSprint VERSION 0.4.15 LANGUAGES CXX)
 if(NOT WIN32)
     message(FATAL_ERROR "SpaceSprint requires the Windows SDK")
 endif()
@@ -23,6 +23,7 @@ add_executable(SpaceSprintUI WIN32
     src/ui/clipboard.cpp
     src/ui/dashboard.cpp
     src/ui/treemap.cpp
+    src/ui/map_interaction.cpp
     src/ui/canvas.cpp
     src/ui/scan_session.cpp
     src/ui/folder_watch.cpp
